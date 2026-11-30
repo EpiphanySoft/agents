@@ -1,6 +1,6 @@
 ---
 name: mutation
-description: Mutation testing and settling what it finds. Use when making, reading or checking a mutation baseline, when settling an area's surviving changes (alone or in a relay), when a pull request changes code a baseline ran, or when adopting this process in a project. Covers the outcomes, the runs, the baseline and its records, tests a run can't use, staleness, how each survivor is settled and who decides, "no tests", the area's report and when an area is done.
+description: Mutation testing and settling what it finds. Use when making, reading or checking a mutation baseline, when settling an area's surviving changes (alone or in a relay), when a pull request changes code a baseline ran, or when adopting this process in a project. Covers the outcomes, the runs, the baseline and its records, tests a run can't use, staleness, how each survivor is settled and who decides, "no tests", the bulk round, its report and when an area is done.
 ---
 
 # Mutation testing
@@ -42,10 +42,11 @@ its area's survivors are settled.
 - **One change by hand.** The project has a way to run one test file against one change, with the
     changed code imported ahead of the installed one (without that every change seems to survive).
     Use it to try a test just written before a whole run.
-- **When.** The baseline is made once, before the sweep. An area's sweep runs its stale modules
-    again before working from their survivors (see *Staleness*). The **settled run** comes at the end
-    of the area's sweep, once its other tests are in: a full run of every module in the area, never a
-    rerun of chosen changes, which records only those.
+- **When.** The baseline is made once, before the sweep. After it, mutation work is done in **bulk
+    rounds** (below), never one pull request at a time: runs that take hours at the end of each pull
+    request don't scale. An area's sweep may still fix its findings and coverage in a step of its
+    own; its mutation work joins the next round. A **settled run** is a full run of every module in
+    an area, never a rerun of chosen changes, which records only those.
 - **The tools' own trial.** A pull request that changes the mutation tooling or its workflow runs a
     trial on one small module, so the whole chain is checked before it merges.
 
@@ -91,7 +92,8 @@ Committed, one set per area, in a folder the project names:
     with no line (its lines appear more than once in its function, or not at all) is found by its
     name.
 - **`<area>.json`**, the settled record, written after the settled run: its outcomes and content, the
-    pull request that settled the area, the issues it found and the equivalents it left.
+    pull request that settled the area (the round's closing one), the issues it found and the
+    equivalents it left.
 
 The run's artifacts expire (90 days on GitHub); the committed records don't.
 
@@ -172,32 +174,59 @@ process, naming the test that reaches it.
 
 ## Who decides
 
-- **Without asking:** a test that kills survivors and changes nothing the code does. The batch's or
-    the area's mutation run proves it.
-- **The user's, in the area's walk thru:** removing code, making a data shape impossible, a mark, a
-    bug, an equivalent left unmarked, a test that would be slow, a function reached only through a
-    started process. The agent lists each with its reason and changes nothing. In a relay the
-    coordinator collects them across the batches, so each kind of question is asked once per area.
+- **Without asking:** a test that kills survivors and changes nothing the code does. Its batch's
+    mutation run proves it.
+- **The user's:** removing code, making a data shape impossible, a mark, a bug, an equivalent left
+    unmarked, a test that would be slow, a function reached only through a started process. The
+    agent queues each, with its area, kind and reason, changes nothing, and goes on. The questions
+    wait for the round's walk thru; nothing stops to ask them.
 
-An area with more than about 200 survivors is settled in a relay (the `relay` skill). Its brief
-carries this skill's rules, and its batch check is the mutation run on just the batch's names,
-which must show every survivor it counts as killed as killed.
+## The bulk round
 
-## The area's report, and done
+Mutation work is done in bulk, every area whose record isn't current at once, in five parts.
 
-The area's pull request carries:
+1. **One full run.** Every module of those areas runs on CI in one go, overnight where it is long,
+    with as many jobs at once as the runners allow (a fork's runner allowance may be used). Its
+    `rest` rounds follow until nothing is unrun, then the runs are gathered: the round's starting
+    records, made again for those areas as in *The baseline*.
+2. **Settling without stops.** Agents write the tests that need no asking, in a relay (the `relay`
+    skill) batch by batch; when the user asks for parallel work, several relays run side by side,
+    each a lane on areas of its own. The brief carries this skill's rules. Each batch's check is the
+    mutation run on just the batch's names, which must show every survivor it counts as killed as
+    killed, and each batch adds its queued questions to the progress file. No lane waits on the
+    user.
+3. **One walk thru at the end.** The coordinator asks the queued questions of every area together,
+    grouped by kind across the areas. The routine kinds (equivalents, marks, removing code never
+    reached) are offered for approval in bulk, a group at a time; a bug, and anything unusual, is an
+    item of its own.
+4. **A short final round** applies the answers and carries the lanes' tests, in as few pull
+    requests as make sense: groups of areas, a large area alone. Each merges after its CI and
+    review, and the default branch is merged into the others as each one lands; none waits on
+    another.
+5. **One closing run.** Once all of them merge, one full run of the round's areas on the default
+    branch, so every record comes from one source state. Its settled records, and any survivors it
+    still finds settled, land in one closing pull request.
 
-- the outcomes by file, the baseline's and the settled run's;
+## The round's report, and done
+
+Each pull request of the final round carries, for its areas:
+
 - the survivors by function, with what was done about each;
-- a table of what is done and what is left, nothing at the end;
-- the equivalents left unmarked, each with why;
 - the bugs, by issue;
 - the modules it made stale, or none;
 - every unfit-list addition and test change, from *Tests a run can't use*.
 
-An area is **done** when its settled run (a full run of all its modules on the pull request's code)
-leaves every survivor with a test, a change to the code, a mark or a listed equivalent, and its
-settled record is committed with the area's work.
+The closing pull request carries, for every area of the round:
+
+- the outcomes by file, the round's full run's and the closing run's;
+- the survivors the closing run left, with what was done about each;
+- a table of what is done and what is left, nothing at the end;
+- the equivalents left unmarked, each with why;
+- every unfit-list addition and test change its own run made.
+
+An area is **done** when the closing pull request merges with its settled record, the closing run
+(a full run of all its modules on the default branch) having left every survivor with a test, a
+change to the code, a mark or a listed equivalent.
 
 ## Adopting this skill
 
