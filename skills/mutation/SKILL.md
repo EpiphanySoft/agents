@@ -265,8 +265,9 @@ clean run fail because a test fails (they stop at the first), every test is run 
 that mode, going on past a failure. Each test that failed there runs once on the checkout's tree:
 failing there too, the run stops; passing, it is dropped for the run (a file, or a test
 deselected by its id), with its error in brief and an unfit-list entry suggested with a guessed
-kind, and mutmut runs again without it. The drops are printed and kept in the run's `dropped.txt`,
-which `export` puts in a CI job's artifact; `gather` and `record` copy each job's into its
+kind, and mutmut runs again without it. The drops are printed and kept in the run's `dropped.txt`
+(each one's whole error in `dropped-errors.txt`),
+both of which `export` puts in a CI job's artifact; `gather` and `record` copy each job's into its
 area's record as `dropped` (the test, its kind, the job and the run; a local run's as run
 `local`), and `records_with_drops()` names the records that still list any, for the project's
 test that every committed record lists none. A run never changes or deletes a test.

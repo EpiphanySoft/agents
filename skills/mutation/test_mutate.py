@@ -1355,6 +1355,7 @@ def test_a_file_that_fails_to_collect_in_mutants_alone_is_dropped_and_the_run_go
     assert mutate.main(["export", str(kept), "--name", "core-1", "--area", "core",
                         "--modules", "pkg/money.py"]) == 0  # fmt: skip
     assert "dropped tests/test_beside.py" in (kept / "dropped.txt").read_text(), "in the artifact"
+    assert "==== tests/test_beside.py" in (kept / "dropped-errors.txt").read_text()
 
 
 def test_a_file_that_fails_to_collect_on_the_tree_too_stops_the_run_before_mutmut(
@@ -1523,6 +1524,8 @@ def test_a_test_that_fails_in_mutmuts_stats_alone_is_dropped_and_mutmut_runs_aga
         and "tests/test_mutants_only.py" in (settings["pytest_add_cli_args_test_selection"])
     ), "the file's other tests still run"
     assert f"dropped {test}" in mutate.DROPPED.read_text()
+    errors = mutate.ERRORS.read_text()
+    assert errors.startswith(f"==== {test}\n") and "beside.txt" in errors and "Traceback" in errors
     assert (tests / "test_mutants_only.py").read_text() == FAILING["test_mutants_only.py"]
     by_file, _, _ = mutate.outcomes(mutate.MUTANTS / "src")
     assert by_file["pkg/money.py"]["killed"] == 1, "mutmut ran its changes, after the drop"

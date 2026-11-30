@@ -110,7 +110,7 @@ COMMAND = "mutate.py"
 ROOT = PROJECT = SCRATCH = WORK = TREE = RUN_DIR = MUTANTS = RECORDS = TESTMAP = Path(".")
 BASELINE = Path(".")
 IN_PLACE = False
-UNREACHED = DROPPED = FAILED = STATE = Path(".")
+UNREACHED = DROPPED = ERRORS = FAILED = STATE = Path(".")
 PROJECT_REL = PACKAGE = ""
 REPO: str | None = None
 WORKFLOW = "mutate.yml"
@@ -185,7 +185,8 @@ def check_schema(value, schema: dict, where: str) -> None:
 def setup(path: Path | str) -> None:
     """The config read, checked against the schema, and set as this module's values."""
     global CONFIG, COMMAND, ROOT, PROJECT, SCRATCH, WORK, TREE, RUN_DIR, MUTANTS, RECORDS
-    global TESTMAP, BASELINE, IN_PLACE, UNREACHED, DROPPED, FAILED, STATE, PROJECT_REL, PACKAGE
+    global TESTMAP, BASELINE, IN_PLACE, UNREACHED, DROPPED, ERRORS, FAILED, STATE, PROJECT_REL
+    global PACKAGE
     global REPO, WORKFLOW, EXCLUDE, SLOW, UNFIT, INSTALL, TESTRUN_ARGS, LIMIT_GB, WORKER_GB
     global AREA_HOOK, DEFAULT_AREA, AREA_PREFIX, AREA_GLOBS, SIZE, PARALLEL, LEAST_PER_JOB
     global CHANGED_PER_JOB, JOB_MINUTES, REST_MINUTES, REST_WORKERS, MATRIX
@@ -221,6 +222,7 @@ def setup(path: Path | str) -> None:
     STATE = SCRATCH / "mutate-baseline.json"
     UNREACHED = WORK / "unreached.txt"  # the last run's modules, when no test file reached them
     DROPPED = WORK / "dropped.txt"  # the last run's tests that failed in mutants/ alone
+    ERRORS = WORK / "dropped-errors.txt"  # each one's whole error, as pytest reported it
     FAILED = WORK / "failed.json"  # what failed in mutmut's stats or clean run (mutation_report)
     REPO = cfg.get("repo")
     WORKFLOW = cfg.get("workflow", "mutate.yml")
@@ -557,6 +559,15 @@ def said_dropped(dropped: dict[str, str], lead: str = "dropped", ran: bool = Fal
     return "\n".join(out) + "\n"
 
 
+def keep_errors(dropped: dict[str, str]) -> None:
+    """Each dropped test's whole error, as pytest reported it, where the brief one is cut short
+    (a long path, an assertion's repr): kept beside dropped.txt, and in a job's artifact."""
+    with ERRORS.open("a") as kept:
+        for test, error in sorted(dropped.items()):
+            kept.write(f"==== {test}\n{error.rstrip()}\n\n")
+    print(f"each one's whole error: {ERRORS}")
+
+
 def said_failing(failing: dict[str, str], ran: bool = False) -> str:
     how = "fails on the tree too" if ran else "fails to collect on the tree too"
     return "".join(f"{f} {how}: a real failure\n{short(e)}\n" for f, e in sorted(failing.items()))
@@ -714,6 +725,7 @@ def run(args) -> int:
     print(f"with {len(tests)} test files: {', '.join(t.removeprefix('tests/') for t in tests)}")
     UNREACHED.unlink(missing_ok=True)
     DROPPED.unlink(missing_ok=True)
+    ERRORS.unlink(missing_ok=True)
     if not tests:
         # mutmut can't run without tests; every change is untested. `export` says so.
         print("no test file reaches these modules (one run as a subprocess, say): nothing run")
@@ -735,6 +747,7 @@ def run(args) -> int:
         said = said_dropped(dropped)
         print(said, end="")
         DROPPED.write_text(said)
+        keep_errors(dropped)
         tests = [t for t in tests if t not in dropped]
         if not tests:
             print("every test file was dropped: nothing run")
@@ -762,6 +775,7 @@ def run(args) -> int:
         print(said, end="")
         with DROPPED.open("a") as kept:
             kept.write(said)
+        keep_errors(new)
         deselect = [*deselect, *sorted(new)]
         configure(args.modules, tests, deselect)
         print(f"mutmut again, without {len(new)} dropped")
@@ -1350,7 +1364,7 @@ def export(args) -> int:
             write_survivors(out / "survivors.txt", survivors, src_of(src))
         except (OSError, subprocess.CalledProcessError, ValueError):
             (out / "survivors.txt").write_text("".join(f"# {n}\n" for n in survivors))
-    for kept in (WORK / "mutmut.log", DROPPED):
+    for kept in (WORK / "mutmut.log", DROPPED, ERRORS):
         if kept.exists():
             shutil.copy2(kept, out / kept.name)
     job = {"name": args.name, "area": args.area, "modules": args.modules}
