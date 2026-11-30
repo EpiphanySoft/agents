@@ -959,6 +959,59 @@ elif args[:2] == ["run", "view"]:
     assert [x.split(": ", 1)[1] for x in out] == ["1 queued", "1 failure, 1 success"]
 
 
+def test_the_drivers_status_reads_try_again_after_a_short_wait_and_its_dispatch_never(
+    monkeypatch, capsys
+):
+    """A run just started isn't listed at once, so gh's first look at it can fail: the
+    baseline's reads of a run (its status, the newest dispatch) try again a few times after
+    a short wait, then give up. The dispatch is never tried again: a second would start a
+    second run."""
+    calls, slept, failing = [], [], [2]
+    view = json.dumps({"status": "completed", "jobs": [{"name": "a", "conclusion": "success",
+                                                        "status": "completed"}]})  # fmt: skip
+
+    def gh(*args):
+        calls.append(args[:2])
+        if failing[0]:
+            failing[0] -= 1
+            raise subprocess.CalledProcessError(
+                1, ["gh", *args], stderr="could not find any workflow run with ID: 77\n"
+            )
+        return json.dumps([{"databaseId": 78, "createdAt": "2999-01-01T00:00:00Z"}]) if (
+            args[:2] == ("run", "list")) else view  # fmt: skip
+
+    import time as real
+
+    monkeypatch.setattr(mutate, "gh", gh)
+    monkeypatch.setattr(mutate, "time", argparse.Namespace(
+        sleep=slept.append, strftime=real.strftime, gmtime=real.gmtime, time=real.time,
+        monotonic=real.monotonic,
+    ))  # fmt: skip
+    assert mutate.wait("someone/fork", "77") == []
+    assert calls == [("run", "view")] * 3
+    assert slept == list(mutate.READ_WAITS[:2])
+    out = capsys.readouterr().out
+    assert "gh run view failed (could not find any workflow run with ID: 77): again in" in out
+    # Every try failing: the last failure is raised.
+    failing[0], slept[:] = len(mutate.READ_WAITS) + 1, []
+    with pytest.raises(subprocess.CalledProcessError):
+        mutate.status("someone/fork", "77")
+    assert slept == list(mutate.READ_WAITS)
+    # An older gh prints no link: the newest dispatch since is looked up the same way.
+    calls[:], slept[:], failing[0] = [], [], 0
+    monkeypatch.setattr(mutate, "gh", lambda *a: (calls.append(a[:2]) or "no link") if (
+        a[:2] == ("workflow", "run")) else gh(*a))  # fmt: skip
+    failing[0] = 1
+    assert mutate.dispatch("someone/fork", "main", {"areas": "*"}) == "78"
+    assert calls == [("workflow", "run"), ("run", "list"), ("run", "list")]
+    # The dispatch failing: raised at once, never tried again.
+    calls[:], failing[0] = [], 1
+    monkeypatch.setattr(mutate, "gh", gh)
+    with pytest.raises(subprocess.CalledProcessError):
+        mutate.dispatch("someone/fork", "main", {"areas": "*"})
+    assert calls == [("workflow", "run")]
+
+
 def test_the_changes_left_after_the_runs_leave_out_jobs_that_ran_nothing():
     _job("1", "auth-1", "auth", "pkg/auth/users.py", [1, None, None])
     _job("2", "auth-1.r1-1", "auth", "pkg/auth/users.py", [None, 1, None])
