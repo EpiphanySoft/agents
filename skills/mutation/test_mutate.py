@@ -452,6 +452,81 @@ def test_gather_keeps_each_modules_content_as_its_runs_ran_it_and_refuses_code_t
     assert not (proj / "records" / "baseline-auth.json").exists()
 
 
+# A job's dropped.txt, as a run writes it; an older run's names the unfit list the old way.
+DROPPED_TXT = (
+    "dropped tests/test_beside.py: it fails to collect in mutants/ and collects on the tree\n"
+    "    FileNotFoundError: beside.txt\n"
+    '  suggested for the unfit list (mutation.toml): "tests/test_beside.py" = "reads a path"\n'
+    "  or made in the run's tree by mutation.toml's install commands\n"
+    "dropped tests/test_src.py::test_reads[a b]: it fails in mutants/ and passes on the tree\n"
+    "    AssertionError: mutmut\n"
+    '  suggested for the unfit list (mutation.toml): "tests/test_src.py::test_reads[a b]" = '
+    '"reads source"\n'
+)
+OLD_DROPPED_TXT = (
+    "dropped tests/test_dev_sh.py: it fails to collect in the copy and collects on the tree\n"
+    "    FileNotFoundError: web/pins\n"
+    '  suggested for mutate.UNFIT: "tests/test_dev_sh.py": '
+    '"reads a path the copy doesn\'t lay out"\n'
+)
+
+
+def test_gather_records_each_areas_dropped_tests_with_the_job_and_run_that_dropped_them(proj):
+    """A committed record's drops must be settled (SKILL.md, *Tests a run can't use*), so each
+    area's record names them: the test, its kind, the job and its run."""
+    d = _job("1", "core-1", "core", "pkg/money.py", [1, 0])
+    (d / "dropped.txt").write_text(DROPPED_TXT)
+    old = _job("2", "core-1.r1-1", "core", "pkg/money.py", [None, 1])
+    (old / "dropped.txt").write_text(OLD_DROPPED_TXT)
+    _job("1", "ledger-1", "ledger", "pkg/ledger/post.py", [1])
+    assert mutate.gather(argparse.Namespace(run=["1", "someone/fork:2"], no_record=False)) == 0
+    core = json.loads((proj / "records" / "baseline-core.json").read_text())
+    assert core["dropped"] == [
+        {"test": "tests/test_beside.py", "kind": "reads a path", "job": "core-1", "run": "1"},
+        {"test": "tests/test_dev_sh.py", "kind": "reads a path the copy doesn't lay out",
+         "job": "core-1.r1-1", "run": "2"},
+        {"test": "tests/test_src.py::test_reads[a b]", "kind": "reads source", "job": "core-1",
+         "run": "1"},
+    ]  # fmt: skip
+    ledger = json.loads((proj / "records" / "baseline-ledger.json").read_text())
+    assert ledger["dropped"] == []
+    assert mutate.records_with_drops() == ["baseline-core"]
+
+
+def test_a_local_record_names_the_local_runs_drops_and_a_settling_run_its_own(proj, tmp_path):
+    meta(mutate.MUTANTS / "src", "pkg/money.py", [1, 0])
+    mutate.WORK.mkdir(parents=True, exist_ok=True)
+    mutate.DROPPED.write_text(OLD_DROPPED_TXT)
+    assert mutate.record(args(name="core", first=True, from_=None)) == 0
+    got = json.loads((proj / "records" / "core.json").read_text())
+    assert got["dropped"] == [{"test": "tests/test_dev_sh.py",
+                               "kind": "reads a path the copy doesn't lay out", "job": None,
+                               "run": "local"}]  # fmt: skip
+    mutate.DROPPED.unlink()  # the settling run dropped nothing
+    assert mutate.record(args(name="core", first=False, pr=7, from_=None)) == 0
+    assert json.loads((proj / "records" / "core.json").read_text())["dropped"] == []
+    # From runs `export` kept: each job's own.
+    d = tmp_path / "kept"
+    meta(d / "src", "pkg/money.py", [1])
+    (d / "job.json").write_text(json.dumps({"name": "core-2", "area": "core", "modules": "x"}))
+    (d / "dropped.txt").write_text(OLD_DROPPED_TXT)
+    assert mutate.record(args(name="other", first=True, from_=[str(d)])) == 0
+    got = json.loads((proj / "records" / "other.json").read_text())
+    assert [(e["test"], e["job"], e["run"]) for e in got["dropped"]] == [
+        ("tests/test_dev_sh.py", "core-2", None)
+    ]
+
+
+def test_records_with_drops_read_a_missing_field_as_none_dropped(proj):
+    write(proj / "records" / "old.json", json.dumps({"name": "old", "modules": []}))
+    write(proj / "records" / "empty.json", json.dumps({"name": "empty", "modules": [],
+                                                       "dropped": []}))  # fmt: skip
+    assert mutate.records_with_drops() == []
+    write(proj / "records" / "x.json", json.dumps(
+        {"name": "x", "modules": [], "dropped": [{"test": "tests/test_a.py"}]}))  # fmt: skip
+    assert mutate.records_with_drops() == ["x"]
+
+
 SHOWN = """# pkg.money.x_f__mutmut_2: survived
 --- src/pkg/money.py
 +++ src/pkg/money.py

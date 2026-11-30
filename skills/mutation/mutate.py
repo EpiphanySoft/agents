@@ -891,6 +891,44 @@ def ran(module: str) -> Path:
     return there if there.exists() else PROJECT / "src" / module
 
 
+# A drop as a run writes it in dropped.txt (`said_dropped`), and the entry it suggests: in this
+# script's words or an older run's ("suggested for mutate.UNFIT: "<test>": "<kind>"").
+DROP_LINE = re.compile(r"^dropped (.+?): it fails ")
+SUGGESTED = re.compile(r'^\s+suggested for [^"]*"([^"]+)"\s*[=:]\s*"([^"]*)"')
+
+
+def drops_in(path: Path, job: str | None, run: str | None) -> list[dict]:
+    """The tests a run's dropped.txt names, each with its kind and the job and run that dropped
+    it."""
+    out: list[dict] = []
+    for line in path.read_text().splitlines() if path.exists() else []:
+        if m := DROP_LINE.match(line):
+            out.append({"test": m[1], "kind": None, "job": job, "run": run})
+        elif (m := SUGGESTED.match(line)) and out and out[-1]["test"] == m[1]:
+            out[-1]["kind"] = m[2]
+    return out
+
+
+def drops_of(dirs: list[Path]) -> list[dict]:
+    """The tests the runs `export` kept dropped: each job's, with the run it was part of (its
+    run.json, as `downloaded` keeps it)."""
+    out = []
+    for d in dirs:
+        job = (
+            json.loads((d / "job.json").read_text())["name"] if (d / "job.json").exists() else None
+        )
+        ran = d.parent / "run.json"
+        run = json.loads(ran.read_text())["run"] if ran.exists() else None
+        out += drops_in(d / "dropped.txt", job, run)
+    return sorted(out, key=lambda e: (e["test"], e["job"] or "", e["run"] or ""))
+
+
+def records_with_drops() -> list[str]:
+    """The records that name dropped tests: each must be settled before it is committed, so a
+    committed one names none. A record from before drops were recorded names none."""
+    return [r["name"] for r in records() if r.get("dropped")]
+
+
 def found_order(name: str) -> tuple[int, int]:
     """A found bug's place in a record: a review's ids ("CR3-412") first, then issues ("#412"),
     each by number."""
@@ -898,13 +936,19 @@ def found_order(name: str) -> tuple[int, int]:
 
 
 def recorded(
-    record: dict, by_file: dict[str, Counter], first: bool, args, content: dict | None = None
+    record: dict,
+    by_file: dict[str, Counter],
+    first: bool,
+    args,
+    content: dict | None = None,
+    dropped: list[dict] | None = None,
 ) -> dict:
     """`record` with this run added: the first run's outcomes, modules and each one's content
     as it ran (`first_content`, the checkout's unless given), or the settling run's outcomes,
     its modules joined to the first's, pull request, bugs found, equivalents and each file's
-    content."""
+    content; either way, the tests this run dropped (`dropped`)."""
     out = dict(record)
+    out["dropped"] = dropped or []
     if first:
         out["first"] = counts(by_file)
         out["modules"] = sorted(by_file)
@@ -972,8 +1016,10 @@ def outcomes_of(dirs: list[Path]) -> tuple[dict[str, Counter], list[str]]:
 def record(args) -> int:
     if args.from_:
         by_file, _ = outcomes_of([Path(d) for d in args.from_])
+        dropped = drops_of([Path(d) for d in args.from_])
     else:
         by_file, _, _ = outcomes(MUTANTS / "src")
+        dropped = drops_in(DROPPED, None, "local")
     if not by_file:
         print("no run yet")
         return 1
@@ -985,10 +1031,12 @@ def record(args) -> int:
     if not args.first and "first" not in old:
         print(f"{path.name} has no first run: record it with --first before settling")
         return 1
-    new = recorded(old, by_file, args.first, args)
+    new = recorded(old, by_file, args.first, args, dropped=dropped)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(new, indent=2) + "\n")
     print(f"{path.relative_to(ROOT)}: the {'first' if args.first else 'settling'} run")
+    if dropped:
+        print(f"it dropped {len(dropped)} tests: settle each before the record is committed")
     return 0
 
 
@@ -1569,7 +1617,7 @@ def gather(args) -> int:
             path = RECORDS / f"{name}.json"
             old = json.loads(path.read_text()) if path.exists() else {"name": name}
             path.parent.mkdir(parents=True, exist_ok=True)
-            new = recorded(old, by_file, True, args, content)
+            new = recorded(old, by_file, True, args, content, drops_of(dirs))
             path.write_text(json.dumps(new, indent=2) + "\n")
     # The diffs no job kept, made again at once for every area, then each area's survivors.
     missing = {n: f for _, dirs, _ in kept for n, f in unshown(dirs).items()}
@@ -1584,6 +1632,12 @@ def gather(args) -> int:
     for d in unreached:
         job = json.loads((d / "job.json").read_text())
         print(f"no test file reaches {job['modules']} ({job['area']}): for its sweep")
+    named = [(slug(a), drops_of(ds)) for a, ds, _ in kept]
+    for area, these in named:
+        for e in these:
+            print(f"{area}: {e['job']} (run {e['run']}) dropped {e['test']}: {e['kind']}")
+    if any(these for _, these in named):
+        print("settle each dropped test before the records are committed")
     if unrun:
         print(f"ran nothing, so their areas are not recorded: {' '.join(sorted(unrun))}")
     if differ:

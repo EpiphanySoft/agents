@@ -84,8 +84,9 @@ area from the runs given, and a run over part of an area would record that part 
 Committed, one set per area, in a folder the project names:
 
 - **`baseline-<area>.json`**: the outcomes in total and by file; each file's content (its git blob id)
-    as the runs mutated it; the runs, commit and tool version; the dropped tests (empty once
-    committed, see below).
+    as the runs mutated it; the runs, commit and tool version; the dropped tests, each with its
+    kind and the job and run that dropped it (empty once committed, see below; a record that
+    has no such list names none).
 - **`survivors/<area>.json`**: one survivor a line, in the module's order: its name, file, function,
     line, and the lines it removed and added. A job stopped before it wrote its diffs leaves names
     alone; gathering makes those diffs again from the tool's own changes to the module's code as the
@@ -94,8 +95,8 @@ Committed, one set per area, in a folder the project names:
     with no line (its lines appear more than once in its function, or not at all) is found by its
     name.
 - **`<area>.json`**, the settled record, written after the settled run: its outcomes and content, the
-    pull request that settled the area (the round's closing one), the issues it found and the
-    equivalents it left.
+    pull request that settled the area (the round's closing one), the issues it found, the
+    equivalents it left, and the tests its run dropped (empty once committed).
 
 The run's artifacts expire (90 days on GitHub); the committed records don't.
 
@@ -265,7 +266,10 @@ that mode, going on past a failure. Each test that failed there runs once on the
 failing there too, the run stops; passing, it is dropped for the run (a file, or a test
 deselected by its id), with its error in brief and an unfit-list entry suggested with a guessed
 kind, and mutmut runs again without it. The drops are printed and kept in the run's `dropped.txt`,
-which `export` puts in a CI job's artifact. A run never changes or deletes a test.
+which `export` puts in a CI job's artifact; `gather` and `record` copy each job's into its
+area's record as `dropped` (the test, its kind, the job and the run; a local run's as run
+`local`), and `records_with_drops()` names the records that still list any, for the project's
+test that every committed record lists none. A run never changes or deletes a test.
 
 **The config** is TOML, checked against `mutation-config.schema.json` (each field's meaning is
 there), and holds only what is the project's own:
