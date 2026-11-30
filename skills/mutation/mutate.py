@@ -126,6 +126,7 @@ SIZE, PARALLEL = 1000, 20
 LEAST_PER_JOB, CHANGED_PER_JOB = 500, 100
 JOB_MINUTES, REST_MINUTES, REST_WORKERS, MATRIX = 330, 240, 4, 256
 POLL = 300  # seconds between looks at a workflow run under way
+READ_WAITS = (10, 30, 60)  # seconds before each try again of a failed gh read of a run
 
 
 class Refused(Exception):
@@ -1668,6 +1669,21 @@ def gh(*args: str) -> str:
     return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout  # noqa: S603
 
 
+def gh_read(*args: str) -> str:
+    """A gh read of a run, tried again after each of READ_WAITS when it fails: a run just
+    started isn't listed at once, and the API fails now and then. Only reads: a dispatch tried
+    again would start a second run."""
+    for pause in READ_WAITS:
+        try:
+            return gh(*args)
+        except subprocess.CalledProcessError as e:
+            said = (e.stderr or "").strip().splitlines()
+            print(f"gh {' '.join(args[:2])} failed ({said[-1] if said else e}): again in "
+                  f"{pause} s", flush=True)  # fmt: skip
+            time.sleep(pause)
+    return gh(*args)
+
+
 def dispatch(repo: str, ref: str, inputs: dict[str, str]) -> str:
     """Starts the mutation workflow; its run's id."""
     since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
@@ -1677,9 +1693,9 @@ def dispatch(repo: str, ref: str, inputs: dict[str, str]) -> str:
         return m.group(1)
     for _ in range(20):  # an older gh prints no link: the newest dispatch since
         time.sleep(6)
-        listed = json.loads(gh("run", "list", "-R", repo, "--workflow", WORKFLOW, "--branch",
-                               ref, "--event", "workflow_dispatch", "-L", "5", "--json",
-                               "databaseId,createdAt"))  # fmt: skip
+        listed = json.loads(gh_read("run", "list", "-R", repo, "--workflow", WORKFLOW,
+                                    "--branch", ref, "--event", "workflow_dispatch", "-L", "5",
+                                    "--json", "databaseId,createdAt"))  # fmt: skip
         newer = [r for r in listed if r["createdAt"] >= since]
         if newer:
             return str(newer[0]["databaseId"])
@@ -1688,7 +1704,7 @@ def dispatch(repo: str, ref: str, inputs: dict[str, str]) -> str:
 
 def status(repo: str, run: str) -> tuple[str, dict[str, int], list[str]]:
     """A run's status, its jobs counted by state, and those that failed."""
-    got = json.loads(gh("run", "view", run, "-R", repo, "--json", "status,jobs"))
+    got = json.loads(gh_read("run", "view", run, "-R", repo, "--json", "status,jobs"))
     count: dict[str, int] = {}
     failed = []
     for j in got["jobs"]:
