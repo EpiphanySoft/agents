@@ -24,7 +24,7 @@ always settles one way. The examples here use mutmut, a Python tool; its words (
 | survived | every test passed with the change | settled (below) |
 | no tests | no test calls the function in the tests' own process, so none of its changes ran | work for the sweep (below) |
 | not run | the job ended first (out of time, stopped) | run in a later round; a baseline has none |
-| other | ended any other way (a crash, a tool error) | looked into, each one |
+| other | ended any other way: **crashed** (the tool's process that runs the changes died while it ran, so it and the changes running beside it have no outcome), a tool error | looked into, each one; a crashed change is named in the records and not run again by its run |
 
 **Unsteady outcomes.** A change whose outcome differs between two runs of the same code (killed in
 one, survived in the other) shows a test that isn't reliable, often one that depends on timing: it
@@ -86,7 +86,7 @@ Committed, one set per area, in a folder the project names:
 - **`baseline-<area>.json`**: the outcomes in total and by file; each file's content (its git blob id)
     as the runs mutated it; the runs, commit and tool version; the dropped tests, each with its
     kind and the job and run that dropped it (empty once committed, see below; a record that
-    has no such list names none).
+    has no such list names none); the crashed changes, by name.
 - **`survivors/<area>.json`**: one survivor a line, in the module's order: its name, file, function,
     line, and the lines it removed and added. A job stopped before it wrote its diffs leaves names
     alone; gathering makes those diffs again from the tool's own changes to the module's code as the
@@ -96,7 +96,8 @@ Committed, one set per area, in a folder the project names:
     name.
 - **`<area>.json`**, the settled record, written after the settled run: its outcomes and content, the
     pull request that settled the area (the round's closing one), the issues it found, the
-    equivalents it left, and the tests its run dropped (empty once committed).
+    equivalents it left, the tests its run dropped (empty once committed) and the changes it
+    crashed on.
 
 The run's artifacts expire (90 days on GitHub); the committed records don't.
 
@@ -278,6 +279,21 @@ both of which `export` puts in a CI job's artifact; `gather` and `record` copy e
 area's record as `dropped` (the test, its kind, the job and the run; a local run's as run
 `local`), and `records_with_drops()` names the records that still list any, for the project's
 test that every committed record lists none. A run never changes or deletes a test.
+
+**A crash**, as the script does it: mutmut's fork server runs the changes, and when it dies the
+changes in flight are lost; mutmut keeps each outcome as it comes, so those it finished stand. The
+run reads the crash from mutmut's exit and its log: its `Fork server crashed` line after mutmut
+started running changes, and the changes its `Lost N in-flight mutant(s)` list names (ten at
+most; any more are run again). It gives each named change the outcome crashed where mutmut keeps
+outcomes (its `.meta` files), and resumes mutmut in the same `mutants/` without them: without
+`--only` or `--only-file`, mutmut passes over every change with an outcome; with them, the resume
+names the chosen changes still without one, since mutmut runs every change named again. A crashed
+change is never run again by its run, so one that crashes mutmut every time can't stop it; the
+changes in flight beside it are set aside with it. mutmut resumes at most ten times; after that
+the run stops with what it finished, and what is left is not run, for a later round. A crash
+before any change ran (mutmut's stats or its clean run) stops the run. The summary names the
+crashed changes, `export` lists them in its `job.json`, and `gather` and `record` count them as
+crashed and copy their names into the area's record as `crashed`.
 
 **The config** is TOML, checked against `mutation-config.schema.json` (each field's meaning is
 there), and holds only what is the project's own:

@@ -178,17 +178,18 @@ def test_a_project_at_or_above_the_root_is_refused(proj):
 
 
 def test_outcomes_are_counted_by_file_and_the_odd_ones_count_as_not_run(tmp_path):
-    # killed (1), survived (0), no tests (33), timeout (36), not run (None), suspicious (99)
-    meta(tmp_path, "pkg/taxes/dates.py", [1, 1, 0, 33, 36, None, 99])
+    # killed (1), survived (0), no tests (33), timeout (36), not run (None), suspicious (99),
+    # crashed (set aside by the run)
+    meta(tmp_path, "pkg/taxes/dates.py", [1, 1, 0, 33, 36, None, 99, mutate.CRASHED])
     meta(tmp_path, "pkg/money.py", [3])
     by_file, _, survivors = mutate.outcomes(tmp_path)
     assert survivors == ["pkg.taxes.dates.py.x_f__mutmut_3"]
     c = mutate.counts(by_file)
     assert {k: c[k] for k in mutate.COUNTED} == {
-        "killed": 3, "timeout": 1, "survived": 1, "no tests": 1, "not run": 2,
+        "killed": 3, "timeout": 1, "survived": 1, "no tests": 1, "crashed": 1, "not run": 2,
     }  # fmt: skip
     assert c["files"]["pkg/money.py"] == {
-        "killed": 1, "timeout": 0, "survived": 0, "no tests": 0, "not run": 0,
+        "killed": 1, "timeout": 0, "survived": 0, "no tests": 0, "crashed": 0, "not run": 0,
     }  # fmt: skip
 
 
@@ -1650,3 +1651,210 @@ def test_the_report_plugin_writes_only_for_sessions_that_run_the_code_unchanged(
         mutation_report.pytest_sessionfinish(None, 1)
         assert out.exists() == written, mode
     assert json.loads(out.read_text()) == {"mode": "", "failed": {"tests/test_a.py::test_b": "E"}}
+
+
+# ---- a crash of mutmut's fork server ------------------------------------------------------------
+
+# mutmut as it runs changes in forkserver mode: its changes (FAKE_N of them) in its .meta, kept
+# across runs in the same mutants/ as mutmut keeps them; those named on its command line (globs
+# too), every one of them, or else every one without an outcome; `--max-children` at once, each
+# outcome saved as it comes. A change FAKE_CRASH names takes the fork server down with every
+# change in flight beside it, as mutmut 3 reports it; FAKE_CRASH_EARLY, before any change runs.
+CRASHING_MUTMUT = r"""
+import fnmatch, json, os, sys
+from pathlib import Path
+open(os.environ["FAKE_LOG"], "a").write("mutmut " + " ".join(sys.argv[1:]) + "\n")
+print("    done in 9ms (1 files mutated, 0 ignored, 0 unmodified)")
+crash = ("mutmut.workers.isolation.ForkServerCrashError: Fork server crashed unexpectedly "
+         "(exit code: -1)")
+if os.environ.get("FAKE_CRASH_EARLY"):
+    print("Traceback (most recent call last):\n" + crash + "\nLost 0 in-flight mutant(s):\n")
+    sys.exit(1)
+at = sys.argv.index("--max-children")
+children, named = int(sys.argv[at + 1]), sys.argv[at + 2:]
+meta = Path("mutants/src/pkg/money.py.meta")
+meta.parent.mkdir(parents=True, exist_ok=True)
+if not meta.exists():
+    names = [f"pkg.money.x_total__mutmut_{i}" for i in range(1, int(os.environ["FAKE_N"]) + 1)]
+    meta.write_text(json.dumps({"exit_code_by_key": {n: None for n in names}}))
+codes = json.loads(meta.read_text())["exit_code_by_key"]
+if named:
+    todo = [n for n in codes if any(n == x or fnmatch.fnmatch(n, x) for x in named)]
+else:
+    todo = [n for n, c in codes.items() if c is None]
+print("Running mutation testing")
+crashing = set(json.loads(os.environ.get("FAKE_CRASH", "[]")))
+for k in range(0, len(todo), children):
+    flight = todo[k : k + children]
+    if crashing & set(flight):
+        print("Traceback (most recent call last):\n" + crash)
+        print(f"Lost {len(flight)} in-flight mutant(s):")
+        for n in flight[:10]:
+            print(f"  - {n}")
+        if len(flight) > 10:
+            print(f"  ... and {len(flight) - 10} more")
+        print("\nThis usually indicates a bug in pytest or conftest.py.\n")
+        print("To resume: mutmut run\n(Completed mutants are saved; lost ones will be re-run)")
+        sys.exit(1)
+    for n in flight:
+        codes[n] = 1
+        meta.write_text(json.dumps({"exit_code_by_key": codes}))
+print(f"{len(todo)}/{len(todo)}  done")
+"""
+
+
+@pytest.fixture
+def crashing(stand_ins, tmp_path, monkeypatch):
+    """mutmut as it crashes (CRASHING_MUTMUT), over 6 changes."""
+    tool(tmp_path / "stand-ins" / "crashing-mutmut", CRASHING_MUTMUT)
+    monkeypatch.setenv("FAKE_MUTMUT", str(tmp_path / "stand-ins" / "crashing-mutmut"))
+    monkeypatch.setenv("FAKE_N", "6")
+    return stand_ins
+
+
+def change(i):
+    return f"pkg.money.x_total__mutmut_{i}"
+
+
+def money_codes():
+    return mutate.codes(mutate.MUTANTS / "src")["pkg/money.py"]
+
+
+def crash_on(monkeypatch, *changes):
+    monkeypatch.setenv("FAKE_CRASH", json.dumps([change(i) for i in changes]))
+
+
+def test_changes_in_flight_in_a_crash_are_set_aside_as_crashed_and_mutmut_resumes_without_them(
+    crashing, monkeypatch, capsys
+):
+    """mutmut keeps each outcome as it comes, so a crash loses only the changes in flight: each
+    is named crashed, its outcome saved where mutmut keeps it, and mutmut goes on in the same
+    mutants/ with the rest. The changes beside the crash are run; the crashed ones never again."""
+    crash_on(monkeypatch, 3)
+    got = mutate.main(["run", "pkg/money.py", "--workers", "2"])
+    out = capsys.readouterr().out
+    assert got == 0, out
+    assert mutmut_runs(crashing) == ["mutmut run --max-children 2"] * 2
+    assert money_codes() == {change(1): 1, change(2): 1, change(3): mutate.CRASHED,
+                             change(4): mutate.CRASHED, change(5): 1, change(6): 1}  # fmt: skip
+    assert f"mutmut's fork server crashed: {change(3)}, {change(4)} set aside as crashed" in out
+    assert "mutmut resumed without them (1 of 10)" in out
+    assert f"\n2 crashed (mutmut's fork server died while they ran):\n  {change(3)}\n" in out
+    log = (mutate.WORK / "mutmut.log").read_text()
+    assert log.count("Running mutation testing") == 2 and mutate.RESUMED in log
+    assert mutate.summary(None) == 0 and "2 crashed" in capsys.readouterr().out
+    out_dir = mutate.SCRATCH / "kept"
+    assert mutate.main(["export", str(out_dir), "--name", "core-1", "--area", "core",
+                        "--modules", "pkg/money.py"]) == 0  # fmt: skip
+    assert json.loads((out_dir / "job.json").read_text())["crashed"] == [change(3), change(4)]
+    _, survivors = mutate.outcomes_of([out_dir])
+    assert survivors == [], "a crashed change is no survivor"
+
+
+def test_a_crash_on_resume_sets_those_aside_too_and_a_crashed_change_is_never_run_again(
+    crashing, monkeypatch, capsys
+):
+    crash_on(monkeypatch, 1, 3)
+    got = mutate.main(["run", "pkg/money.py", "--workers", "2"])
+    out = capsys.readouterr().out
+    assert got == 0, out
+    assert len(mutmut_runs(crashing)) == 3
+    crashed = [n for n, c in money_codes().items() if c == mutate.CRASHED]
+    assert crashed == [change(i) for i in range(1, 5)]
+    assert money_codes()[change(5)] == money_codes()[change(6)] == 1
+
+
+def test_a_run_of_chosen_changes_resumes_with_those_of_them_left_unrun(
+    crashing, monkeypatch, capsys
+):
+    """mutmut runs every change named on its command line again, so a resume names only those
+    of the run's choice still without an outcome."""
+    crash_on(monkeypatch, 2)
+    picked = mutate.SCRATCH / "picked.txt"
+    write(picked, f"{change(4)}\n{change(5)}\n")
+    got = mutate.main(["run", "pkg/money.py", "--workers", "2", "--only", change(1), change(2),
+                       "pkg.money.x_total__mutmut_3", "--only-file", str(picked)])  # fmt: skip
+    out = capsys.readouterr().out
+    assert got == 0, out
+    _, resumed = mutmut_runs(crashing)
+    assert resumed == f"mutmut run --max-children 2 {change(3)} {change(4)} {change(5)}"
+    assert money_codes()[change(6)] is None, "never chosen"
+    # Nothing left of the choice once the crash is set aside: mutmut is not run again.
+    crash_on(monkeypatch, 5)
+    capsys.readouterr()
+    assert mutate.main(["run", "pkg/money.py", "--workers", "2", "--only", change(4),
+                        change(5)]) == 0  # fmt: skip
+    assert len(mutmut_runs(crashing)) == 3
+
+
+def test_a_run_that_crashes_past_its_resumes_stops_with_what_it_finished(
+    crashing, monkeypatch, capsys
+):
+    monkeypatch.setattr(mutate, "CRASH_ROUNDS", 1)
+    crash_on(monkeypatch, 1, 3)
+    got = mutate.main(["run", "pkg/money.py", "--workers", "2"])
+    out = capsys.readouterr().out
+    assert got == 1, out
+    assert len(mutmut_runs(crashing)) == 2
+    assert "mutmut's fork server crashed again after 1 resumes: the rest is left unrun" in out
+    assert money_codes()[change(3)] == mutate.CRASHED, "named crashed all the same"
+    assert money_codes()[change(5)] is None, "for a later round"
+    assert "by file:" in out, "the outcomes so far are printed"
+
+
+def test_a_crash_before_any_change_ran_stops_the_run(crashing, monkeypatch, capsys):
+    monkeypatch.setenv("FAKE_CRASH_EARLY", "1")
+    got = mutate.main(["run", "pkg/money.py", "--workers", "2"])
+    out = capsys.readouterr().out
+    assert got == 1, out
+    assert len(mutmut_runs(crashing)) == 1 and "set aside" not in out
+
+
+CRASH_LOG = """\
+⠋ Generating mutants\r⠙ Generating mutants
+    done in 879ms (3 files mutated, 372 ignored, 0 unmodified)
+Running mutation testing
+Traceback (most recent call last):
+  File "isolation.py", line 718, in wait_for_result
+mutmut.workers.isolation.ForkServerCrashError: Fork server crashed unexpectedly (exit code: -1)
+Lost 12 in-flight mutant(s):
+  - pkg.a.x_f__mutmut_25
+  - pkg.a.x_f__mutmut_28
+{more}
+This usually indicates a bug in pytest or conftest.py.
+"""
+
+
+def test_a_crash_is_read_from_mutmuts_log_the_changes_it_names_and_how_many_it_lost():
+    named = ["pkg.a.x_f__mutmut_25", "pkg.a.x_f__mutmut_28"]
+    text = CRASH_LOG.format(more="  ... and 10 more\n")
+    assert mutate.crash_in(text) == (named, 12)
+    assert mutate.crash_in(CRASH_LOG.format(more="")) == (named, 12)
+    # Before any change ran (its stats, its clean run): no changes' crash.
+    assert mutate.crash_in(text.replace("Running mutation testing\n", "")) is None
+    assert mutate.crash_in("Running mutation testing\nFailed to run clean test\n") is None
+    # Only the attempt since the last resume counts.
+    assert mutate.crash_in(text + mutate.RESUMED + "\nRunning mutation testing\n6/6 done\n") is None
+
+
+def test_gather_and_record_name_each_crashed_change_and_count_it_not_run(proj, tmp_path, capsys):
+    d = _job("1", "core-1", "core", "pkg/money.py", [1, mutate.CRASHED, None])
+    _job("2", "core-1.r1-1", "core", "pkg/money.py", [None, None, 1])
+    assert mutate.gather(argparse.Namespace(run=["1", "2"], no_record=False)) == 0
+    core = json.loads((proj / "records" / "baseline-core.json").read_text())
+    assert core["crashed"] == ["pkg.money.py.x_f__mutmut_2"]
+    first = core["first"]
+    assert (first["killed"], first["crashed"], first["not run"]) == (2, 1, 0)
+    assert "core: pkg.money.py.x_f__mutmut_2 crashed mutmut" in capsys.readouterr().out
+    assert mutate.record(args(name="kept", first=True, from_=[str(d)])) == 0
+    assert json.loads((proj / "records" / "kept.json").read_text())["crashed"] == [
+        "pkg.money.py.x_f__mutmut_2"
+    ]
+    meta(mutate.MUTANTS / "src", "pkg/money.py", [mutate.CRASHED, 1])
+    assert mutate.record(args(name="core", first=True, from_=None)) == 0
+    got = json.loads((proj / "records" / "core.json").read_text())
+    assert got["crashed"] == ["pkg.money.py.x_f__mutmut_1"]
+    assert "1 changes crashed mutmut: look into each" in capsys.readouterr().out
+    meta(mutate.MUTANTS / "src", "pkg/money.py", [1, 1])
+    assert mutate.record(args(name="core", first=False, pr=7, from_=None)) == 0
+    assert json.loads((proj / "records" / "core.json").read_text())["crashed"] == []

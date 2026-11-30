@@ -27,9 +27,12 @@ is never changed or deleted by a run. The test map is built afresh every run: a 
 the last one never tries tests added since. `--only` reruns chosen changes (names or globs,
 `pkg.ledger.lots.x__consume__mutmut_*`). The run is stopped if its processes pass the memory
 limit, measured as PSS, since mutmut's workers rename themselves `mutmut: <change>`; a worker
-past its own limit is stopped and its change counted killed. At the end, and with `summary`, it
-prints the outcomes by file and the survivors by function, and writes each survivor's change to
-survivors.txt.
+past its own limit is stopped and its change counted killed. When mutmut's fork server, which
+runs the changes, crashes, the changes it had in flight are set aside as crashed, never run
+again, and mutmut resumes in the same mutants/ without them, at most `CRASH_ROUNDS` times; a
+crash before any change ran (its stats, its clean run) stops the run. At the end, and with
+`summary`, it prints the outcomes by file, the survivors by function and the crashed changes,
+and writes each survivor's change to survivors.txt.
 
 `preflight` makes the tree as a run does and collects every test file a job may use in its
 mutants/, as mutmut's stats collect them (with the modules named, their changes made first),
@@ -51,9 +54,10 @@ those whose settled run is current; with `--parallel N` it makes their changes a
 test run) and splits a job of more than its share into jobs that each run some (`loans-1.r0-1`);
 with `--rest <run>...`, instead, jobs for the changes those runs left unrun, split by mutmut's
 estimates; with `--changed <commit>`, the changes on the lines written since it. `export` keeps a
-job's outcomes, survivors, drops and log for its artifact; `gather` downloads runs' artifacts and
-records each area's first run as `baseline-<area>`, with its survivors; `baseline` runs the whole
-loop, round after round; `stale` names the modules changed since their latest record.
+job's outcomes, survivors, drops, crashed changes and log for its artifact; `gather` downloads
+runs' artifacts and records each area's first run as `baseline-<area>`, with its survivors and
+crashed changes; `baseline` runs the whole loop, round after round; `stale` names the modules
+changed since their latest record.
 
 Exit status: 0 done; 1 a run stopped (a real failure, the memory limit, nothing to run) or a
 check failed; 2 a bad config or arguments.
@@ -83,12 +87,15 @@ PLUGINS = HERE / "plugins"  # the pytest plugins and the diffs script, on PYTHON
 SCHEMA = HERE / "mutation-config.schema.json"
 
 OUT_OF_MEMORY = -signal.SIGUSR1  # mutmut records a worker stopped so with this exit code
+# A change in flight when mutmut's fork server crashed, given this exit code by the run so that
+# mutmut, resumed, counts it done: no process ends with it (0 to 255, or a signal's negative).
+CRASHED = 1000
 OUTCOME = {1: "killed", 3: "killed", OUT_OF_MEMORY: "killed", 0: "survived", 5: "no tests",
            33: "no tests", 34: "skipped",
            36: "timeout", 24: "timeout", -24: "timeout", 152: "timeout", 255: "timeout",
-           37: "type check", None: "not run"}  # fmt: skip
+           37: "type check", CRASHED: "crashed", None: "not run"}  # fmt: skip
 # A record's outcomes, in this order; "suspicious" and the rest count as not run.
-COUNTED = ("killed", "timeout", "survived", "no tests", "not run")
+COUNTED = ("killed", "timeout", "survived", "no tests", "crashed", "not run")
 
 # Each change's tests run in one process, and a test's temporary folder goes when it passes:
 # pytest keeps every test's folder of its last three sessions, and all of a session a timeout
@@ -103,6 +110,11 @@ COLLECT_ARGS = ["--collect-only", "-q", "--rootdir=.", "--tb=native"]
 # The tests run as mutmut runs them, without its `-x`, so every failing test is found.
 TEST_ARGS = ["-q", "--rootdir=.", "--tb=native", "-p", "no:randomly"]
 DROP_ROUNDS = 3  # mutmut runs again at most this often after dropping the tests that failed
+# mutmut resumes at most this often after its fork server crashed: each resume makes its changes
+# and runs its clean tests again, and what is left after the last goes to a later round.
+CRASH_ROUNDS = 10
+# The line a resume starts its part of mutmut.log with: a crash is read from the part after it.
+RESUMED = "---- mutate.py: mutmut resumed after its fork server crashed ----"
 
 # The config's values, set by `setup`.
 CONFIG = Path("mutation.toml")
@@ -657,26 +669,36 @@ def runaways(workers: dict[int, tuple[str, float]], cap: float) -> list[int]:
     return [pid for pid, (_, gb) in workers.items() if gb > cap]
 
 
-def mutmut_command(args) -> list[str]:
-    """The tree's mutmut over the changes `--only` and `--only-file` name, or every one."""
-    only = [
+def chosen(args) -> list[str]:
+    """The changes `--only` and `--only-file` name (names or globs); none, every one."""
+    return [
         *(args.only or []),
         *(Path(args.only_file).read_text().split() if args.only_file else []),
     ]
+
+
+def mutmut_command(args, names: list[str] | None = None) -> list[str]:
+    """The tree's mutmut over `names`, or the changes the run chose (`chosen`)."""
+    only = chosen(args) if names is None else names
     return [str(RUN_DIR / ".venv" / "bin" / "mutmut"), "run", "--max-children", str(args.workers),
             *only]  # fmt: skip
 
 
-def run_mutmut(args) -> tuple[int, bool]:
+def run_mutmut(args, resume: bool = False, names: list[str] | None = None) -> tuple[int, bool]:
     """The tree's mutmut from a fresh mutants/ (its map of the tests as they are), its memory
     watched: its exit code, and whether it was stopped past the limit. What failed in its stats
-    or clean run is left in `FAILED`."""
-    shutil.rmtree(MUTANTS, ignore_errors=True)
+    or clean run is left in `FAILED`. With `resume`, it goes on in the mutants/ it left, which
+    hold each outcome it saved, over `names` (`mutmut_command`), its log added to the last."""
+    if not resume:
+        shutil.rmtree(MUTANTS, ignore_errors=True)
     FAILED.unlink(missing_ok=True)
     env = with_plugins({**os.environ, "MUTATION_FAILED": str(FAILED)})
-    log = (WORK / "mutmut.log").open("w")
+    log = (WORK / "mutmut.log").open("a" if resume else "w")
+    if resume:
+        log.write(f"\n{RESUMED}\n")
+        log.flush()
     # The tree's own mutmut, with arguments from the command line it was run with.
-    proc = subprocess.Popen(mutmut_command(args), cwd=RUN_DIR, env=env, stdout=log,  # noqa: S603
+    proc = subprocess.Popen(mutmut_command(args, names), cwd=RUN_DIR, env=env, stdout=log,  # noqa: S603
                             stderr=subprocess.STDOUT)  # fmt: skip
     peak, largest, stopped = 0.0, 0.0, threading.Event()
 
@@ -783,8 +805,98 @@ def run(args) -> int:
     else:
         print(f"a test still fails in mutmut's stats or clean run after {DROP_ROUNDS} rounds")
         return 1
+    if code and not stopped:
+        code, stopped = past_crashes(args, code)
     summary(None)
     return 1 if stopped else code
+
+
+# mutmut's report of a crash of its fork server, which runs the changes: the changes in flight
+# are lost (it names ten at most), and those it finished are saved.
+FORK_CRASH = re.compile(r"^(?:[\w.]+: )?Fork server crashed unexpectedly \(exit code: -?\d+\)$")
+LOST = re.compile(r"^Lost (\d+) in-flight mutant\(s\):$")
+LOST_NAME = re.compile(r"^  - (\S+)$")
+RUNNING = "Running mutation testing"  # mutmut's line as it starts running changes
+
+
+def crash_in(log: str) -> tuple[list[str], int] | None:
+    """A crash of mutmut's fork server while it ran changes, in mutmut's log since its last
+    resume: the changes it names lost, and how many it lost; None for no crash, or one before
+    any change ran (its stats, its clean run)."""
+    lines = log.rsplit(RESUMED, 1)[-1].replace("\r", "\n").split("\n")
+    crash = next((i for i, x in enumerate(lines) if FORK_CRASH.match(x)), None)
+    if crash is None or RUNNING not in lines[:crash]:
+        return None
+    for i, line in enumerate(lines[crash + 1 :], crash + 1):
+        if m := LOST.match(line):
+            names = []
+            for x in lines[i + 1 :]:
+                if not (n := LOST_NAME.match(x)):
+                    break
+                names.append(n[1])
+            return names, int(m[1])
+    return None
+
+
+def set_aside(names: list[str]) -> list[str]:
+    """Each change named given the exit code `CRASHED` where mutmut keeps its outcome (its
+    .meta), as mutmut writes one, so a resume passes it by: those it set, still without one."""
+    wanted, done = set(names), []
+    for meta in sorted((MUTANTS / "src").rglob("*.meta")):
+        data = json.loads(meta.read_text())
+        keys = data["exit_code_by_key"]
+        these = [n for n in keys if n in wanted and keys[n] is None]
+        if these:
+            keys.update(dict.fromkeys(these, CRASHED))
+            meta.write_text(json.dumps(data, indent=4))  # as mutmut writes it
+            done += these
+    return sorted(done)
+
+
+def unrun(args) -> list[str]:
+    """The changes the run chose (`chosen`; every one without a choice) still without an
+    outcome."""
+    picked = chosen(args)
+    return [
+        n
+        for keys in codes(MUTANTS / "src").values()
+        for n, c in keys.items()
+        if c is None and (not picked or any(n == p or fnmatch.fnmatch(n, p) for p in picked))
+    ]
+
+
+def past_crashes(args, code: int) -> tuple[int, bool]:
+    """mutmut resumed after each crash of its fork server while it ran changes, without the
+    changes in flight, each set aside as crashed (`set_aside`): never run again, so one that
+    crashes it every time can't stop the run. A resume names the changes left of the run's
+    choice, since mutmut runs every change named on its command line again; without a choice,
+    none, and mutmut runs those without an outcome. Ends with mutmut's exit code and whether it
+    was stopped past the memory limit, once it ends without a crash, has nothing left to run, or
+    crashed again past `CRASH_ROUNDS` resumes (exit code 1)."""
+    resumes = 0
+    while code and (lost := crash_in((WORK / "mutmut.log").read_text(errors="replace"))):
+        named, count = lost
+        aside = set_aside(named)
+        more = count - len(named)  # mutmut names ten at most: the rest run again
+        unnamed = f"; {more} more in flight, unnamed, run again" if more > 0 else ""
+        print(f"mutmut's fork server crashed: {', '.join(aside) or 'nothing'} set aside as "
+              f"crashed{unnamed}")  # fmt: skip
+        if not aside and more <= 0:
+            print("mutmut's fork server crashed with no change in flight to set aside: see the log")
+            return code, False
+        left = unrun(args)
+        if not left:
+            return 0, False
+        if resumes == CRASH_ROUNDS:
+            print(f"mutmut's fork server crashed again after {CRASH_ROUNDS} resumes: the rest is "
+                  "left unrun")  # fmt: skip
+            return 1, False
+        resumes += 1
+        print(f"mutmut resumed without them ({resumes} of {CRASH_ROUNDS})")
+        code, stopped = run_mutmut(args, resume=True, names=left if chosen(args) else [])
+        if stopped:
+            return code, True
+    return code, False
 
 
 def _progress() -> str:
@@ -814,6 +926,11 @@ def outcomes(src: Path) -> tuple[dict[str, Counter], dict[str, Counter], list[st
     return counted(codes(src))
 
 
+def crashed_in(by_file_codes: dict[str, dict[str, int | None]]) -> list[str]:
+    """The changes set aside as crashed (`past_crashes`), by name."""
+    return sorted(n for keys in by_file_codes.values() for n, c in keys.items() if c == CRASHED)
+
+
 def counted(by_file_codes: dict[str, dict[str, int | None]]):
     """Exit codes by file as outcomes: by file, by function, and the survivors' names."""
     by_file: dict[str, Counter] = defaultdict(Counter)
@@ -835,16 +952,19 @@ def summary(_args) -> int:
     if not by_file:
         print("no run yet")
         return 1
-    print("\nby file: killed, timeout, survived, no tests, not run")
+    print("\nby file: killed, timeout, survived, no tests, crashed, not run")
     for rel, c in by_file.items():
         print(f"  {rel:40} {c['killed']:5} {c['timeout']:4} {c['survived']:5} "
-              f"{c['no tests']:4} {c['not run']:5}")  # fmt: skip
+              f"{c['no tests']:4} {c['crashed']:4} {c['not run']:5}")  # fmt: skip
     print("\nsurvivors by function")
     for fn, c in sorted(by_fn.items(), key=lambda x: -x[1]["survived"]):
         if c["survived"]:
             print(f"  {c['survived']:4} of {sum(c.values()):4}  {fn.removeprefix(PACKAGE + '.')}")
     write_survivors(WORK / "survivors.txt", survivors, src_of(MUTANTS / "src"))
     print(f"\n{len(survivors)} survivors; each change in {WORK / 'survivors.txt'}")
+    if crashed := crashed_in(codes(MUTANTS / "src")):
+        print(f"\n{len(crashed)} crashed (mutmut's fork server died while they ran):")
+        print("".join(f"  {n}\n" for n in crashed), end="")
     return 0
 
 
@@ -957,13 +1077,16 @@ def recorded(
     args,
     content: dict | None = None,
     dropped: list[dict] | None = None,
+    crashed: list[str] | None = None,
 ) -> dict:
     """`record` with this run added: the first run's outcomes, modules and each one's content
     as it ran (`first_content`, the checkout's unless given), or the settling run's outcomes,
     its modules joined to the first's, pull request, bugs found, equivalents and each file's
-    content; either way, the tests this run dropped (`dropped`)."""
+    content; either way, the tests this run dropped (`dropped`) and the changes it set aside as
+    crashed (`crashed`)."""
     out = dict(record)
     out["dropped"] = dropped or []
+    out["crashed"] = crashed or []
     if first:
         out["first"] = counts(by_file)
         out["modules"] = sorted(by_file)
@@ -1032,9 +1155,11 @@ def record(args) -> int:
     if args.from_:
         by_file, _ = outcomes_of([Path(d) for d in args.from_])
         dropped = drops_of([Path(d) for d in args.from_])
+        crashed = crashed_in(merged([Path(d) for d in args.from_]))
     else:
         by_file, _, _ = outcomes(MUTANTS / "src")
         dropped = drops_in(DROPPED, None, "local")
+        crashed = crashed_in(codes(MUTANTS / "src"))
     if not by_file:
         print("no run yet")
         return 1
@@ -1046,12 +1171,14 @@ def record(args) -> int:
     if not args.first and "first" not in old:
         print(f"{path.name} has no first run: record it with --first before settling")
         return 1
-    new = recorded(old, by_file, args.first, args, dropped=dropped)
+    new = recorded(old, by_file, args.first, args, dropped=dropped, crashed=crashed)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(new, indent=2) + "\n")
     print(f"{path.relative_to(ROOT)}: the {'first' if args.first else 'settling'} run")
     if dropped:
         print(f"it dropped {len(dropped)} tests: settle each before the record is committed")
+    if crashed:
+        print(f"{len(crashed)} changes crashed mutmut: look into each")
     return 0
 
 
@@ -1342,9 +1469,9 @@ def testmap(_args) -> int:
 
 
 def export(args) -> int:
-    """The last run's outcomes (mutmut's .meta files), survivors, drops and log, in `dir`. A run
-    stopped by the job's time limit is stopped here for good first; what it finished is kept,
-    since mutmut saves each outcome as it comes."""
+    """The last run's outcomes (mutmut's .meta files), survivors, drops, crashed changes (in its
+    job.json) and log, in `dir`. A run stopped by the job's time limit is stopped here for good
+    first; what it finished is kept, since mutmut saves each outcome as it comes."""
     for pid in _mutmut_pids():
         with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGKILL)
@@ -1371,6 +1498,8 @@ def export(args) -> int:
     job = {"name": args.name, "area": args.area, "modules": args.modules}
     if UNREACHED.exists():
         job["unreached"] = True
+    if crashed := crashed_in(codes(src)):
+        job["crashed"] = crashed
     (out / "job.json").write_text(json.dumps(job) + "\n")
     changes = sum(sum(c.values()) for c in by_file.values())
     print(f"{out}: {changes} changes, {len(survivors)} survivors")
@@ -1604,7 +1733,7 @@ def gather(args) -> int:
     unreached = [
         d for d in jobs.values() if json.loads((d / "job.json").read_text()).get("unreached")
     ]
-    print("area: changes, killed, survived, no tests, not run")
+    print("area: changes, killed, survived, no tests, crashed, not run")
     unrun: list[str] = []
     differ: list[str] = []
     kept: list[tuple[str, list[Path], dict[str, str]]] = []
@@ -1613,7 +1742,7 @@ def gather(args) -> int:
         c = counts(by_file)
         total = sum(c[k] for k in COUNTED)
         print(f"  {area:22} {total:6} {c['killed'] + c['timeout']:6} {c['survived']:6} "
-              f"{c['no tests']:5} {c['not run']:5}")  # fmt: skip
+              f"{c['no tests']:5} {c['crashed']:5} {c['not run']:5}")  # fmt: skip
         by_source: dict[str, list[Path]] = defaultdict(list)
         for d in dirs:
             if d not in unreached:
@@ -1632,7 +1761,8 @@ def gather(args) -> int:
             path = RECORDS / f"{name}.json"
             old = json.loads(path.read_text()) if path.exists() else {"name": name}
             path.parent.mkdir(parents=True, exist_ok=True)
-            new = recorded(old, by_file, True, args, content, drops_of(dirs))
+            new = recorded(old, by_file, True, args, content, drops_of(dirs),
+                           crashed_in(merged(dirs)))  # fmt: skip
             path.write_text(json.dumps(new, indent=2) + "\n")
     # The diffs no job kept, made again at once for every area, then each area's survivors.
     missing = {n: f for _, dirs, _ in kept for n, f in unshown(dirs).items()}
@@ -1653,6 +1783,9 @@ def gather(args) -> int:
             print(f"{area}: {e['job']} (run {e['run']}) dropped {e['test']}: {e['kind']}")
     if any(these for _, these in named):
         print("settle each dropped test before the records are committed")
+    for area, dirs, _ in kept:
+        for n in crashed_in(merged(dirs)):
+            print(f"{slug(area)}: {n} crashed mutmut: look into it")
     if unrun:
         print(f"ran nothing, so their areas are not recorded: {' '.join(sorted(unrun))}")
     if differ:
