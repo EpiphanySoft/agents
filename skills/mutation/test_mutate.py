@@ -1321,14 +1321,14 @@ def test_an_error_in_brief_is_the_test_files_line_and_the_exception_however_pyte
         "Traceback (most recent call last):\n"
         '  File "/x/site-packages/_pytest/runner.py", line 361, in from_call\n'
         "    result = func()\n"
-        '  File "/t/mutants/tests/test_a.py", line 9, in test_b\n'
+        f'  File "/{"t" * 200}/mutants/tests/test_a.py", line 9, in test_b\n'
         '    assert "mutmut" not in inspect.getsource(m)\n'
         "AssertionError: assert 'mutmut' not in '" + "x" * 500 + "'\n"
         "  \n"
         "  ...Full output truncated (2288 lines hidden), use '-vv' to show\n"
     )
     lines = mutate.short(error).splitlines()
-    assert lines[0] == '    File "/t/mutants/tests/test_a.py", line 9, in test_b'
+    assert lines[0] == f'    File "/{"t" * 200}/mutants/tests/test_a.py", line 9, in test_b'
     assert lines[1] == '    assert "mutmut" not in inspect.getsource(m)'
     assert lines[2].startswith("    AssertionError: assert 'mutmut' not in 'xxx")
     assert len(lines) == 3 and len(lines[2]) <= 4 + 160 and lines[2].endswith("…")

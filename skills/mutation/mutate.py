@@ -511,13 +511,15 @@ RAISED = re.compile(r"^[A-Za-z_][\w.]*(Error|Exception|Exit|Failed|Interrupt)\b"
 
 def short(error: str) -> str:
     """An error in brief: the test file's own last line in its traceback, and the exception
-    (not what pytest prints after it, such as what it truncated), each held to a line's length."""
+    (not what pytest prints after it, such as what it truncated), the code and the exception
+    held to a line's length; the file's line whole, since it names the test."""
     lines = [x.strip() for x in error.strip().splitlines() if x.strip()]
     own = [i for i, x in enumerate(lines) if x.startswith('File "') and "/tests/" in x]
     kept = lines[own[-1] : own[-1] + 2] if own else []
     raised = [x for x in lines if RAISED.match(x)] or lines[-1:]
     kept += [x for x in raised[-1:] if x not in kept]
-    return "\n".join(f"    {x if len(x) <= 160 else x[:159] + '…'}" for x in kept)
+    held = [x if x.startswith('File "') or len(x) <= 160 else x[:159] + "…" for x in kept]
+    return "\n".join(f"    {x}" for x in held)
 
 
 LAID_OUT = "reads a path the run's tree doesn't hold (one git ignores, or made outside the tests)"
