@@ -1,6 +1,6 @@
 ---
 name: mutation
-description: Mutation testing and settling what it finds. Use when making, reading or checking a mutation baseline, when settling an area's surviving changes (alone or in a relay), when a pull request changes code a baseline ran, or when adopting this process in a project. Covers the outcomes, the runs, the baseline and its records, tests a run can't use, staleness, how each survivor is settled and who decides, "no tests", the area's report and when an area is done.
+description: Mutation testing and settling what it finds. Use when making, reading or checking a mutation baseline, when settling an area's surviving changes (alone or in a relay), when a pull request changes code a baseline ran, or when adopting this process in a project. Covers the outcomes, the runs, the baseline and its records, tests a run can't use, staleness, how each survivor is settled and who decides, "no tests", the bulk round, its report and when an area is done.
 ---
 
 # Mutation testing
@@ -33,8 +33,10 @@ its area's survivors are settled.
 
 ## Runs
 
-- **Never in the checkout.** The tool rewrites the code it tests, so a run works in a copy, laid out
-    like the repository so a path a test takes from the root reads the same.
+- **Never in the checkout.** The tool rewrites the code it tests, so a run works in a tree of its
+    own: a git worktree of the commit it tests, where every path a test takes reads as in the
+    checkout. On CI the runner's checkout is that tree, a clean throwaway one. A local run tests
+    what is committed, and refuses changes not committed to what it would test.
 - **Fresh each time.** A run builds a new map of which tests reach which function. A map reused from
     an earlier run never tries the tests added since.
 - **Fast tests only.** Every test that reaches a function runs once per change to it, so slow suites
@@ -42,10 +44,11 @@ its area's survivors are settled.
 - **One change by hand.** The project has a way to run one test file against one change, with the
     changed code imported ahead of the installed one (without that every change seems to survive).
     Use it to try a test just written before a whole run.
-- **When.** The baseline is made once, before the sweep. An area's sweep runs its stale modules
-    again before working from their survivors (see *Staleness*). The **settled run** comes at the end
-    of the area's sweep, once its other tests are in: a full run of every module in the area, never a
-    rerun of chosen changes, which records only those.
+- **When.** The baseline is made once, before the sweep. After it, mutation work is done in **bulk
+    rounds** (below), never one pull request at a time: runs that take hours at the end of each pull
+    request don't scale. An area's sweep may still fix its findings and coverage in a step of its
+    own; its mutation work joins the next round. A **settled run** is a full run of every module in
+    an area, never a rerun of chosen changes, which records only those.
 - **The tools' own trial.** A pull request that changes the mutation tooling or its workflow runs a
     trial on one small module, so the whole chain is checked before it merges.
 
@@ -81,8 +84,9 @@ area from the runs given, and a run over part of an area would record that part 
 Committed, one set per area, in a folder the project names:
 
 - **`baseline-<area>.json`**: the outcomes in total and by file; each file's content (its git blob id)
-    as the runs mutated it; the runs, commit and tool version; the dropped tests (empty once
-    committed, see below).
+    as the runs mutated it; the runs, commit and tool version; the dropped tests, each with its
+    kind and the job and run that dropped it (empty once committed, see below; a record that
+    has no such list names none).
 - **`survivors/<area>.json`**: one survivor a line, in the module's order: its name, file, function,
     line, and the lines it removed and added. A job stopped before it wrote its diffs leaves names
     alone; gathering makes those diffs again from the tool's own changes to the module's code as the
@@ -91,7 +95,8 @@ Committed, one set per area, in a folder the project names:
     with no line (its lines appear more than once in its function, or not at all) is found by its
     name.
 - **`<area>.json`**, the settled record, written after the settled run: its outcomes and content, the
-    pull request that settled the area, the issues it found and the equivalents it left.
+    pull request that settled the area (the round's closing one), the issues it found, the
+    equivalents it left, and the tests its run dropped (empty once committed).
 
 The run's artifacts expire (90 days on GitHub); the committed records don't.
 
@@ -101,17 +106,19 @@ the survivors folder, and only that folder. A check for private names or secrets
 
 ## Tests a run can't use
 
-Some tests fail only in the copy: they read a module's source (the copy holds the tool's rewrite),
-ask git about a path the copy links, or start processes that inherit the tool's environment.
+Some tests fail only under the tool: they read a module's source (the tool runs its rewrite), read
+a file the run's tree lacks (one git ignores, made outside the tests), or start processes that
+inherit the tool's environment.
 
-1. A run drops a test that fails in its copy automatically, so it never stops partway.
+1. A run drops a test that fails under the tool automatically, as it collects or as it runs, so
+    it never stops partway.
 2. It proves each drop: the test runs once on the real tree. Failing there too, it is a real
     failure, and the run stops.
 3. It keeps a short traceback for each drop and suggests an entry for the project's list of tests
     unfit for a mutation run, with a guess at the kind.
 4. The agent that ran the tests resolves each suggestion; for a run on CI, the agent that commits
     its records. It either adds the test to the unfit list with its real reason, or changes the test
-    so it no longer depends on the copy (reading the source from the real tree, say). It never
+    so it no longer depends on the tool (reading the source from the real tree, say). It never
     deletes the test or weakens what it checks.
 5. Its summary of the run lists every unfit-list addition and every test change, each with its
     reason, for the user to review.
@@ -172,32 +179,129 @@ process, naming the test that reaches it.
 
 ## Who decides
 
-- **Without asking:** a test that kills survivors and changes nothing the code does. The batch's or
-    the area's mutation run proves it.
-- **The user's, in the area's walk thru:** removing code, making a data shape impossible, a mark, a
-    bug, an equivalent left unmarked, a test that would be slow, a function reached only through a
-    started process. The agent lists each with its reason and changes nothing. In a relay the
-    coordinator collects them across the batches, so each kind of question is asked once per area.
+- **Without asking:** a test that kills survivors and changes nothing the code does. Its batch's
+    mutation run proves it.
+- **The user's:** removing code, making a data shape impossible, a mark, a bug, an equivalent left
+    unmarked, a test that would be slow, a function reached only through a started process. The
+    agent queues each, with its area, kind and reason, changes nothing, and goes on. The questions
+    wait for the round's walk thru; nothing stops to ask them.
 
-An area with more than about 200 survivors is settled in a relay (the `relay` skill). Its brief
-carries this skill's rules, and its batch check is the mutation run on just the batch's names,
-which must show every survivor it counts as killed as killed.
+## The bulk round
 
-## The area's report, and done
+Mutation work is done in bulk, every area whose record isn't current at once, in five parts.
 
-The area's pull request carries:
+1. **One full run.** Every module of those areas runs on CI in one go, overnight where it is long,
+    with as many jobs at once as the runners allow (a fork's runner allowance may be used). Its
+    `rest` rounds follow until nothing is unrun, then the runs are gathered: the round's starting
+    records, made again for those areas as in *The baseline*. They land in a pull request of
+    their own, records and survivors only, merged before any lane starts, so every lane works
+    from the same survivors on the default branch.
+2. **Settling without stops.** Agents write the tests that need no asking, in a relay (the `relay`
+    skill) batch by batch; when the user asks for parallel work, several relays run side by side,
+    each a lane on areas of its own. The brief carries this skill's rules. Each batch's check is the
+    mutation run on just the batch's names, which must show every survivor it counts as killed as
+    killed, and each batch adds its queued questions to the progress file. No lane waits on the
+    user.
+3. **One walk thru at the end.** The coordinator asks the queued questions of every area together,
+    grouped by kind across the areas. The routine kinds (equivalents, marks, removing code never
+    reached) are offered for approval in bulk, a group at a time; a bug, and anything unusual, is an
+    item of its own.
+4. **A short final round** applies the answers and carries the lanes' tests, in as few pull
+    requests as make sense: groups of areas, a large area alone. Each merges after its CI and
+    review, and the default branch is merged into the others as each one lands; none waits on
+    another.
+5. **One closing run.** Once all of them merge, one full run of the round's areas on the default
+    branch, so every record comes from one source state. Its settled records, and any survivors it
+    still finds settled, land in one closing pull request. A survivor it settles with a test needs
+    nothing more. One that needs the code changed (a removal, a mark, a bug's fix) is the user's,
+    asked in a short walk thru, and changed there without running again: the record names each
+    module the pull request changes as stale, with why, and those modules join the next round.
 
-- the outcomes by file, the baseline's and the settled run's;
+## The round's report, and done
+
+Each pull request of the final round carries, for its areas:
+
 - the survivors by function, with what was done about each;
-- a table of what is done and what is left, nothing at the end;
-- the equivalents left unmarked, each with why;
 - the bugs, by issue;
 - the modules it made stale, or none;
 - every unfit-list addition and test change, from *Tests a run can't use*.
 
-An area is **done** when its settled run (a full run of all its modules on the pull request's code)
-leaves every survivor with a test, a change to the code, a mark or a listed equivalent, and its
-settled record is committed with the area's work.
+The closing pull request carries, for every area of the round:
+
+- the outcomes by file, the round's full run's and the closing run's;
+- the survivors the closing run left, with what was done about each;
+- a table of what is done and what is left, nothing at the end;
+- the equivalents left unmarked, each with why;
+- the modules it changed after the closing run, each stale on purpose, with why;
+- every unfit-list addition and test change its own run made.
+
+An area is **done** when the closing pull request merges with its settled record, the closing run
+(a full run of all its modules on the default branch) having left every survivor with a test, a
+change to the code, a mark or a listed equivalent. A module the closing pull request changed is
+done in the next round.
+
+## Scripts
+
+`mutate.py`, in this folder, runs all of the above for a Python project tested with pytest and
+mutmut, laid out as `src/<package>/` and `tests/` beside its `pyproject.toml`. A project calls it
+with its config, from where the skill sits (a submodule, say), under the Python of the project's
+own environment (so `coverage` and the project's own code import):
+
+```sh
+python <skill>/mutate.py --config <project>/mutation.toml <command> ...
+```
+
+Its commands: `run <module>...` (with `--tests`, `--workers`, `--only`, `--only-file`, `--map`,
+`--limit`, `--worker-limit`), `preflight [<module>...]`, `summary`, `check <change> <test file>`,
+`record <name> --first | --pr N`, and the CI baseline's `testrun`, `testmap`, `plan`, `export`,
+`gather`, `baseline` and `stale`. `mutate.py --help` and the script's docstring say what each does.
+Exit status: 0 done; 1 a run stopped or a check failed; 2 a bad config or arguments, or changes
+not committed to what a run would test.
+
+**Its tree.** A local run makes a git worktree of HEAD in the scratch folder, afresh each run, each
+submodule a worktree of the checkout's own at the commit HEAD pins (no fetch), and runs the
+config's install commands in its project folder (its environment, with mutmut, from the lock).
+mutmut makes its `mutants/` there. A run refuses changes not committed to the modules it tests and
+the test files it selects; `check` alone copies its test file in from the checkout, so a test just
+written can be tried first. On CI (the config's `in_place_env`, `CI` by default, set) there is no
+worktree: the runner's checkout is the tree.
+
+**Tests a run can't use**, as the script does it: before mutmut, every test file is collected in
+`mutants/` as mutmut's stats collect them, going on past an error; and when mutmut's stats or its
+clean run fail because a test fails (they stop at the first), every test is run in `mutants/` in
+that mode, going on past a failure. Each test that failed there runs once on the checkout's tree:
+failing there too, the run stops; passing, it is dropped for the run (a file, or a test
+deselected by its id), with its error in brief and an unfit-list entry suggested with a guessed
+kind, and mutmut runs again without it. The drops are printed and kept in the run's `dropped.txt`
+(each one's whole error in `dropped-errors.txt`),
+both of which `export` puts in a CI job's artifact; `gather` and `record` copy each job's into its
+area's record as `dropped` (the test, its kind, the job and the run; a local run's as run
+`local`), and `records_with_drops()` names the records that still list any, for the project's
+test that every committed record lists none. A run never changes or deletes a test.
+
+**The config** is TOML, checked against `mutation-config.schema.json` (each field's meaning is
+there), and holds only what is the project's own:
+
+- where things are: the root, the project folder, the package, the scratch folder (git ignores
+    it), the records' folder;
+- which tests a run never uses: the slow ones (a pattern on file names) and the unfit list (test
+    files or single tests by id, each with its reason), and the modules never mutated;
+- how its tree is made ready (`install`), and when a run works in place;
+- how modules map to areas: a function of the project's (`module:name`) or the package's first
+    folder, the default area, and the prefix left off records' names;
+- the CI side: the repository and workflow the baseline starts, and its jobs' shape (minutes,
+    workers, the most jobs a run takes), as the project's workflow runs them;
+- the command the project calls it by, for its help and the commands its messages suggest.
+
+**The workflow** is the project's own. It runs `testrun` in parts and uploads each part's
+`<scratch>/testmap/`; then a plan job runs `preflight`, `testmap` and `plan` (with the inputs
+`areas`, `jobs`, `parallel`, `rest` and `changed`, as `baseline` dispatches them) and uploads
+`map.json` and `<scratch>/rest/`; then a job per planned job runs `run <modules> --map ...`
+(`--only-file` for a job that runs some changes) under a time limit, and `export`, uploading the
+result as `mutation-<job name>`, which `gather` downloads.
+
+**Its tests**, `test_mutate.py` beside it, run with pytest alone, against a tiny project in a
+throwaway repository and stand-ins for mutmut, gh and the tree's install.
 
 ## Adopting this skill
 

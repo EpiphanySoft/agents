@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "A project's mutation config (a TOML file, such as mutation.toml beside the project's pyproject.toml)",
+  "description": "Read by the mutation skill's mutate.py, given with --config. The script checks the config against this schema and refuses one that doesn't match, naming the field. It knows the keywords used here: type, required, properties, additionalProperties, pattern, minLength, minimum, items, minItems, uniqueItems. Paths are from the repository's root unless said otherwise.",
+  "type": "object",
+  "required": [
+    "project",
+    "package",
+    "scratch",
+    "records"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "root": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional, \".\" when left out: the repository's root, from the folder holding this file."
+    },
+    "command": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional: how the project runs the script (\"tools/dev.sh mutate\"), for its help and the commands its messages suggest. \"mutate.py\" when left out."
+    },
+    "project": {
+      "type": "string",
+      "description": "The folder holding the Python project: src/<package>/, tests/ (pytest's test_*.py files), pyproject.toml and its lock, below the root. mutmut runs there, in the run's tree, and makes its mutants/ there.",
+      "minLength": 1
+    },
+    "package": {
+      "type": "string",
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+      "description": "The package under src/ that runs are made of: a module is a path under src/, such as pkg/money.py."
+    },
+    "scratch": {
+      "type": "string",
+      "minLength": 1,
+      "description": "A folder git ignores, for the run's worktree and its files (mutate/), the test map (testmap/), downloaded CI runs (mutate-ci/), the changes of jobs that run some (rest/), survivors gathered without recording (mutate-results/baseline/) and the baseline loop's state (mutate-baseline.json)."
+    },
+    "records": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The committed records' folder: <name>.json per area and survivors/<area>.json."
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$",
+      "description": "Optional: the GitHub repository whose workflow runs the CI baseline, as owner/name; gather, plan --rest and baseline need it."
+    },
+    "workflow": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional, \"mutate.yml\" when left out: the workflow file baseline starts."
+    },
+    "exclude": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true,
+      "description": "Optional: globs (fnmatch, from src/) of the modules never mutated, such as the project's own dev tools or generated code."
+    },
+    "slow": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional: a regular expression searched in each test file's name (without .py); a file it finds is never a run's test."
+    },
+    "unfit": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Optional: the tests unfit for a mutation run, each with why: a test file (tests/test_x.py), never a run's test, or one test by its node id (tests/test_x.py::test_y), deselected."
+    },
+    "install": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        },
+        "minItems": 1
+      },
+      "description": "Optional: the commands that make the run's tree ready, each run in its project folder: at least its environment (.venv, with mutmut, from the lock). [[\"uv\", \"sync\", \"--frozen\", \"--group\", \"mutation\", \"--quiet\"]] when left out."
+    },
+    "in_place_env": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional, \"CI\" when left out: an environment variable that, set and not empty, makes a run work in the checkout itself rather than a worktree: a CI runner's checkout is a clean throwaway tree. Never set it in a checkout someone works in: the run rewrites its pyproject.toml's [tool.mutmut] and makes mutants/ there."
+    },
+    "testrun": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Optional: pytest's arguments for testrun beside the test files, such as [\"-n\", \"auto\"]."
+    },
+    "limit_gb": {
+      "type": "number",
+      "description": "Optional, 15 when left out: run's default --limit, the GB (PSS) of mutmut and its workers past which the run is stopped."
+    },
+    "worker_gb": {
+      "type": "number",
+      "description": "Optional, 3 when left out: run's default --worker-limit, the GB of its own past which a change's worker is stopped and the change counted killed."
+    },
+    "areas": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional: how modules are grouped into areas, the units a sweep works through and the records are kept by.",
+      "properties": {
+        "of": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "A function, as module:name, importable by the Python that runs the script, given a module's repository path (project/src/pkg/x.py) and returning its area or None. Without it, a module's area is its first folder under the package."
+        },
+        "default": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The area of a module the function gives none (a top-level module, without the function). \"core\" when left out."
+        },
+        "prefix": {
+          "type": "string",
+          "description": "Left off an area's name in its job and record names (\"server/\": server/ledger's jobs ledger-1, its record baseline-ledger)."
+        },
+        "globs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "plan's and baseline's default --areas. [\"*\"] when left out."
+        }
+      }
+    },
+    "ci": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional: the CI baseline's job shape, as the project's workflow runs its jobs; each has the default shown.",
+      "properties": {
+        "size": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Code lines a job is packed to (1000)."
+        },
+        "parallel": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "baseline's default jobs at once (20)."
+        },
+        "least_per_job": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The fewest changes a full run splits a job into (500)."
+        },
+        "changed_per_job": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The changes of a job of a fix's run, plan --changed (100)."
+        },
+        "job_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The minutes a job's mutation run is given before it is stopped (330)."
+        },
+        "rest_minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Of those, the minutes for a rest job's changes, the rest for mutmut's stats and clean run (240)."
+        },
+        "rest_workers": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The workers a job runs (4)."
+        },
+        "matrix": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The most jobs one workflow run takes (256, GitHub's); more wait for the next round."
+        }
+      }
+    }
+  }
+}
