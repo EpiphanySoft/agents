@@ -1,0 +1,1869 @@
+#!/usr/bin/env python3
+"""Mutation runs with mutmut, for a Python project laid out as src/<package>/ and tests/, from its
+config (mutation-config.schema.json beside this script; SKILL.md, *Scripts*):
+
+    mutate.py [--config mutation.toml] run <module>... [--tests FILE...] [--workers N]
+                                           [--only NAME...] [--only-file FILE] [--map MAP]
+    mutate.py preflight [<module>...]
+    mutate.py summary
+    mutate.py check <change> <test file>
+    mutate.py record <name> --first | --pr N [--found '#n'...] [--equivalent N] [--from DIR...]
+    mutate.py testrun | testmap | plan [--rest <run>...] | export <dir> | gather <run>...
+    mutate.py baseline [--repo R] [--ref REF] [--jobs NAME...] | stale
+
+`run` tests HEAD: mutmut changes the code it tests, so it works in a tree of its own, a git
+worktree of HEAD in <scratch>/mutate/tree made afresh with its submodules (on CI, where the
+config's `in_place_env` is set, the runner's checkout itself), and it refuses changes not
+committed to what it would test. It makes the tree ready (`install`), writes mutmut's settings,
+and runs it over the modules named (paths under src/, such as pkg/money.py or pkg/loans/), with
+the test files that import them, those the test map says reach them, and any named, never the
+slow ones (`slow`) nor those unfit for a run (`unfit`). Before mutmut, it collects them in
+mutants/ as mutmut's stats do: a file that fails there and collects on the checkout's tree is
+dropped and named, with a guess for the unfit list; one that fails on the tree too stops the
+run. When mutmut's stats or its clean run fail because a test fails, the run finds every test
+that fails in mutants/ and runs each on the tree: one that fails there too stops the run; the
+others are dropped (deselected), named the same way, and mutmut runs again without them. A test
+is never changed or deleted by a run. The test map is built afresh every run: a rerun reusing
+the last one never tries tests added since. `--only` reruns chosen changes (names or globs,
+`pkg.ledger.lots.x__consume__mutmut_*`). The run is stopped if its processes pass the memory
+limit, measured as PSS, since mutmut's workers rename themselves `mutmut: <change>`; a worker
+past its own limit is stopped and its change counted killed. At the end, and with `summary`, it
+prints the outcomes by file and the survivors by function, and writes each survivor's change to
+survivors.txt.
+
+`preflight` makes the tree as a run does and collects every test file a job may use in its
+mutants/, as mutmut's stats collect them (with the modules named, their changes made first),
+naming each that fails and why: a tree's problem found in a minute, before any job.
+
+`check` runs one change against one test file in the last run's mutants/, the changed code ahead
+of the installed one, the test file copied in from the checkout first.
+
+`record` keeps the last run in <records>/<name>.json: with `--first`, the area's first run (its
+outcomes, its modules and each one's content as git names it); without, the run that settles the
+area, with its pull request, the bugs it found, the equivalents left and each module's content, so
+a module changed since shows its run as stale. `--from` reads runs `export` kept instead.
+
+The CI baseline runs every module on a workflow's runners side by side. `testrun` runs the tests
+under coverage, each test's file its context; `testmap` combines the parts into
+<scratch>/testmap/map.json, each module's reaching test files, which `run --map` adds to those
+importing it. `plan` packs each area's modules into jobs of about `--size` code lines, leaving out
+those whose settled run is current; with `--parallel N` it makes their changes as mutmut does (no
+test run) and splits a job of more than its share into jobs that each run some (`loans-1.r0-1`);
+with `--rest <run>...`, instead, jobs for the changes those runs left unrun, split by mutmut's
+estimates; with `--changed <commit>`, the changes on the lines written since it. `export` keeps a
+job's outcomes, survivors, drops and log for its artifact; `gather` downloads runs' artifacts and
+records each area's first run as `baseline-<area>`, with its survivors; `baseline` runs the whole
+loop, round after round; `stale` names the modules changed since their latest record.
+
+Exit status: 0 done; 1 a run stopped (a real failure, the memory limit, nothing to run) or a
+check failed; 2 a bad config or arguments.
+"""
+
+import argparse
+import ast
+import contextlib
+import fnmatch
+import functools
+import importlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from collections import Counter, defaultdict
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PLUGINS = HERE / "plugins"  # the pytest plugins and the diffs script, on PYTHONPATH where used
+SCHEMA = HERE / "mutation-config.schema.json"
+
+OUT_OF_MEMORY = -signal.SIGUSR1  # mutmut records a worker stopped so with this exit code
+OUTCOME = {1: "killed", 3: "killed", OUT_OF_MEMORY: "killed", 0: "survived", 5: "no tests",
+           33: "no tests", 34: "skipped",
+           36: "timeout", 24: "timeout", -24: "timeout", 152: "timeout", 255: "timeout",
+           37: "type check", None: "not run"}  # fmt: skip
+# A record's outcomes, in this order; "suspicious" and the rest count as not run.
+COUNTED = ("killed", "timeout", "survived", "no tests", "not run")
+
+# Each change's tests run in one process, and a test's temporary folder goes when it passes:
+# pytest keeps every test's folder of its last three sessions, and all of a session a timeout
+# stopped, and a change runs a session of its own, which can fill a CI runner's disk. Each
+# change's worker names itself for the memory watch (plugins/mutation_worker_name.py), and a
+# session that runs the code unchanged says what failed in it (plugins/mutation_report.py).
+PYTEST_ARGS = ["-p", "no:xdist", "-p", "no:cacheprovider", "-o", "tmp_path_retention_policy=failed",
+               "-p", "mutation_worker_name", "-p", "mutation_report"]  # fmt: skip
+# mutmut's stats run every test of the job in one session stopped at its first error, so the
+# files are collected in mutants/ first, as the stats collect them, going on past an error.
+COLLECT_ARGS = ["--collect-only", "-q", "--rootdir=.", "--tb=native"]
+# The tests run as mutmut runs them, without its `-x`, so every failing test is found.
+TEST_ARGS = ["-q", "--rootdir=.", "--tb=native", "-p", "no:randomly"]
+DROP_ROUNDS = 3  # mutmut runs again at most this often after dropping the tests that failed
+
+# The config's values, set by `setup`.
+CONFIG = Path("mutation.toml")
+COMMAND = "mutate.py"
+ROOT = PROJECT = SCRATCH = WORK = TREE = RUN_DIR = MUTANTS = RECORDS = TESTMAP = Path(".")
+BASELINE = Path(".")
+IN_PLACE = False
+UNREACHED = DROPPED = FAILED = STATE = Path(".")
+PROJECT_REL = PACKAGE = ""
+REPO: str | None = None
+WORKFLOW = "mutate.yml"
+EXCLUDE: list[str] = []
+SLOW: re.Pattern | None = None
+UNFIT: dict[str, str] = {}
+INSTALL = [["uv", "sync", "--frozen", "--group", "mutation", "--quiet"]]
+TESTRUN_ARGS: list[str] = []
+LIMIT_GB, WORKER_GB = 15.0, 3.0
+AREA_HOOK: str | None = None
+DEFAULT_AREA, AREA_PREFIX, AREA_GLOBS = "core", "", ["*"]
+SIZE, PARALLEL = 1000, 20
+LEAST_PER_JOB, CHANGED_PER_JOB = 500, 100
+JOB_MINUTES, REST_MINUTES, REST_WORKERS, MATRIX = 330, 240, 4, 256
+POLL = 300  # seconds between looks at a workflow run under way
+
+
+class Refused(Exception):
+    """A bad config: nothing is run (exit 2)."""
+
+
+# ---- the config ---------------------------------------------------------------------------------
+
+_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "null": type(None)}
+
+
+def _is(value, name: str) -> bool:
+    if name == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if name == "number":
+        return isinstance(value, int | float) and not isinstance(value, bool)
+    return isinstance(value, _TYPES[name])
+
+
+def check_schema(value, schema: dict, where: str) -> None:
+    """A small JSON Schema check, of the keywords the config's schema uses."""
+    types = schema.get("type")
+    if types is not None:
+        names = types if isinstance(types, list) else [types]
+        if not any(_is(value, n) for n in names):
+            raise Refused(f"{where}: must be {' or '.join(names)}, not {json.dumps(value)}")
+    if isinstance(value, str):
+        if len(value) < schema.get("minLength", 0):
+            raise Refused(f"{where}: must not be empty")
+        if "pattern" in schema and not re.search(schema["pattern"], value):
+            raise Refused(f"{where}: {json.dumps(value)} does not match {schema['pattern']}")
+    if _is(value, "number") and "minimum" in schema and value < schema["minimum"]:
+        raise Refused(f"{where}: must be at least {schema['minimum']}")
+    if isinstance(value, dict):
+        for name in schema.get("required", []):
+            if name not in value:
+                raise Refused(f"{where}.{name}: missing")
+        props = schema.get("properties", {})
+        extra = schema.get("additionalProperties", True)
+        for name, item in value.items():
+            if name in props:
+                check_schema(item, props[name], f"{where}.{name}")
+            elif extra is False:
+                raise Refused(f"{where}.{name}: not a known field")
+            elif isinstance(extra, dict):
+                check_schema(item, extra, f"{where}.{name}")
+    if isinstance(value, list):
+        if len(value) < schema.get("minItems", 0):
+            raise Refused(f"{where}: needs at least {schema['minItems']} items")
+        for i, item in enumerate(value):
+            if "items" in schema:
+                check_schema(item, schema["items"], f"{where}[{i}]")
+        if schema.get("uniqueItems") and len({json.dumps(v) for v in value}) != len(value):
+            raise Refused(f"{where}: has the same item twice")
+
+
+def setup(path: Path | str) -> None:
+    """The config read, checked against the schema, and set as this module's values."""
+    global CONFIG, COMMAND, ROOT, PROJECT, SCRATCH, WORK, TREE, RUN_DIR, MUTANTS, RECORDS
+    global TESTMAP, BASELINE, IN_PLACE, UNREACHED, DROPPED, FAILED, STATE, PROJECT_REL, PACKAGE
+    global REPO, WORKFLOW, EXCLUDE, SLOW, UNFIT, INSTALL, TESTRUN_ARGS, LIMIT_GB, WORKER_GB
+    global AREA_HOOK, DEFAULT_AREA, AREA_PREFIX, AREA_GLOBS, SIZE, PARALLEL, LEAST_PER_JOB
+    global CHANGED_PER_JOB, JOB_MINUTES, REST_MINUTES, REST_WORKERS, MATRIX
+    path = Path(path).resolve()
+    try:
+        cfg = tomllib.loads(path.read_text(encoding="utf-8"))
+    except OSError as e:
+        raise Refused(f"config {path}: {e.strerror}") from e
+    except tomllib.TOMLDecodeError as e:
+        raise Refused(f"config {path}: not TOML ({e})") from e
+    check_schema(cfg, json.loads(SCHEMA.read_text(encoding="utf-8")), "config")
+    project = Path(cfg["project"])
+    if project.is_absolute() or ".." in project.parts or project == Path("."):
+        raise Refused("config.project: a folder below the root, not the root or above it")
+    CONFIG = path
+    COMMAND = cfg.get("command", "mutate.py")
+    ROOT = (path.parent / cfg.get("root", ".")).resolve()
+    PROJECT_REL = project.as_posix()
+    PROJECT = ROOT / project
+    PACKAGE = cfg["package"]
+    SCRATCH = ROOT / cfg["scratch"]
+    WORK = SCRATCH / "mutate"
+    # mutmut changes the code it tests, so a run works in a tree of its own: on CI, the runner's
+    # checkout, a clean throwaway tree; elsewhere, a git worktree of HEAD, which holds what the
+    # repository does, so a path the code or tests read reads there as in the checkout.
+    IN_PLACE = bool(os.environ.get(cfg.get("in_place_env", "CI")))
+    TREE = ROOT if IN_PLACE else WORK / "tree"
+    RUN_DIR = TREE / project
+    MUTANTS = RUN_DIR / "mutants"
+    RECORDS = ROOT / cfg["records"]
+    TESTMAP = SCRATCH / "testmap"
+    BASELINE = SCRATCH / "mutate-results" / "baseline"
+    STATE = SCRATCH / "mutate-baseline.json"
+    UNREACHED = WORK / "unreached.txt"  # the last run's modules, when no test file reached them
+    DROPPED = WORK / "dropped.txt"  # the last run's tests that failed in mutants/ alone
+    FAILED = WORK / "failed.json"  # what failed in mutmut's stats or clean run (mutation_report)
+    REPO = cfg.get("repo")
+    WORKFLOW = cfg.get("workflow", "mutate.yml")
+    EXCLUDE = cfg.get("exclude", [])
+    SLOW = re.compile(cfg["slow"]) if cfg.get("slow") else None
+    UNFIT = dict(cfg.get("unfit", {}))
+    INSTALL = cfg.get("install", [["uv", "sync", "--frozen", "--group", "mutation", "--quiet"]])
+    TESTRUN_ARGS = cfg.get("testrun", [])
+    LIMIT_GB = float(cfg.get("limit_gb", 15.0))
+    WORKER_GB = float(cfg.get("worker_gb", 3.0))
+    areas = cfg.get("areas", {})
+    AREA_HOOK = areas.get("of")
+    DEFAULT_AREA = areas.get("default", "core")
+    AREA_PREFIX = areas.get("prefix", "")
+    AREA_GLOBS = areas.get("globs", ["*"])
+    ci = cfg.get("ci", {})
+    SIZE, PARALLEL = ci.get("size", 1000), ci.get("parallel", 20)
+    LEAST_PER_JOB, CHANGED_PER_JOB = ci.get("least_per_job", 500), ci.get("changed_per_job", 100)
+    JOB_MINUTES, REST_MINUTES = ci.get("job_minutes", 330), ci.get("rest_minutes", 240)
+    REST_WORKERS, MATRIX = ci.get("rest_workers", 4), ci.get("matrix", 256)
+    _area_function.cache_clear()
+
+
+def config_name() -> str:
+    """The config's path, from the root where it is below it, for messages."""
+    return CONFIG.relative_to(ROOT).as_posix() if CONFIG.is_relative_to(ROOT) else str(CONFIG)
+
+
+def with_plugins(env: dict) -> dict:
+    """An environment whose Python finds the plugins (`-p mutation_report`)."""
+    path = [str(PLUGINS), *([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])]
+    return {**env, "PYTHONPATH": os.pathsep.join(path)}
+
+
+# ---- the tests a run uses ----------------------------------------------------------------------
+
+
+def _module_names(module: str) -> list[str]:
+    """How a test can import a module: `pkg.ledger.lots` and `from pkg.ledger import lots`, as
+    patterns."""
+    dotted = module.removesuffix(".py").removesuffix("/").replace("/", ".")
+    parent, _, name = dotted.rpartition(".")
+    out = [re.escape(dotted) + r"\b"]
+    if parent:
+        out.append(rf"from {re.escape(parent)} import [^\n]*\b{re.escape(name)}\b")
+    return out
+
+
+def fast_tests() -> list[Path]:
+    """The test files a mutation run may use: not the slow ones, nor those unfit for it."""
+    return [
+        f
+        for f in sorted((PROJECT / "tests").glob("test_*.py"))
+        if not (SLOW and SLOW.search(f.stem)) and f"tests/{f.name}" not in UNFIT
+    ]
+
+
+def unfit_ids() -> list[str]:
+    """The single tests on the unfit list, by node id: deselected in every run."""
+    return sorted(t for t in UNFIT if "::" in t)
+
+
+def mapped(modules: list[str], testmap: dict[str, list[str]]) -> set[str]:
+    """The test files the map says reach any module named (a directory names those in it)."""
+    out: set[str] = set()
+    for m in modules:
+        for module, tests in testmap.items():
+            if module == m or module.startswith(m.rstrip("/") + "/"):
+                out.update(tests)
+    return out
+
+
+def tests_for(
+    modules: list[str], extra: list[str], testmap: dict[str, list[str]] | None = None
+) -> list[str]:
+    """The fast tests that import any module named, those the map says reach one, and those
+    named."""
+    pats = [re.compile(p) for m in modules for p in _module_names(m)]
+    reach = mapped(modules, testmap or {})
+    found = []
+    for f in fast_tests():
+        name = f"tests/{f.name}"
+        if name in reach or any(p.search(f.read_text()) for p in pats):
+            found.append(name)
+    for x in extra:
+        name = f"tests/{Path(x).name}"
+        if name not in found:
+            found.append(name)
+    return found
+
+
+# ---- the run's tree ----------------------------------------------------------------------------
+
+
+def git(*args: str, cwd: Path | None = None) -> str:
+    cmd = [shutil.which("git") or "git", *args]
+    r = subprocess.run(cmd, cwd=cwd or ROOT, capture_output=True, text=True)  # noqa: S603
+    if r.returncode:
+        raise RuntimeError(f"git {' '.join(args)} exited {r.returncode}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def refuse_dirty(paths: list[str]) -> None:
+    """A run tests HEAD, in a worktree of it: what it would test (the modules, the test files
+    it selects) changed and not committed would not be what it tests, so it is refused. On CI
+    the checkout is what runs."""
+    if IN_PLACE or not paths:
+        return
+    said = git("status", "--porcelain", "--untracked-files=all", "--", *paths)
+    if said.strip():
+        raise Refused(
+            "what the run would test has changes not committed; a run tests HEAD, in "
+            f"a worktree of it, so commit them first:\n{said.rstrip()}"
+        )
+
+
+def under_test(modules: list[str], tests: list[str]) -> list[str]:
+    """The paths, from the root, of the modules and test files a run tests."""
+    return [f"{PROJECT_REL}/src/{m}" for m in modules] + [f"{PROJECT_REL}/{t}" for t in tests]
+
+
+def gitlinks(commit: str) -> list[tuple[str, str]]:
+    """The submodules at `commit`: each one's path and the commit it pins."""
+    out = []
+    for line in git("ls-tree", "-r", commit).splitlines():
+        meta, path = line.split("\t", 1)
+        _, kind, sha = meta.split()
+        if kind == "commit":
+            out.append((path, sha))
+    return out
+
+
+def remove_tree() -> None:
+    """The last run's worktree gone, with the worktrees of its submodules, and git's records of
+    them pruned (a worktree removed by hand, too)."""
+    shutil.rmtree(TREE, ignore_errors=True)
+    git("worktree", "prune")
+    for sub, _ in gitlinks("HEAD"):
+        if (ROOT / sub / ".git").exists():
+            git("worktree", "prune", cwd=ROOT / sub)
+
+
+def make_tree() -> None:
+    """Where mutmut runs, made ready: on CI the checkout itself; elsewhere a git worktree of HEAD
+    made afresh, each submodule a worktree of the checkout's own at the commit HEAD pins (no
+    fetch); then the config's install commands, in its project folder."""
+    if not IN_PLACE:
+        remove_tree()
+        TREE.parent.mkdir(parents=True, exist_ok=True)
+        git("worktree", "add", "--detach", "--quiet", str(TREE), "HEAD")
+        for sub, sha in gitlinks("HEAD"):
+            if (ROOT / sub / ".git").exists():  # one the checkout has: none, the tree neither
+                git("worktree", "add", "--detach", "--quiet", str(TREE / sub), sha,
+                    cwd=ROOT / sub)  # fmt: skip
+    shutil.rmtree(MUTANTS, ignore_errors=True)
+    env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+    for command in INSTALL:
+        cmd = [shutil.which(command[0]) or command[0], *command[1:]]
+        subprocess.run(cmd, cwd=RUN_DIR, env=env, check=True)  # noqa: S603 - the config's command
+
+
+def tree_python() -> str:
+    """The tree's own Python, where mutmut is installed."""
+    return str(RUN_DIR / ".venv" / "bin" / "python")
+
+
+def pytest_args(deselect: list[str]) -> list[str]:
+    """`PYTEST_ARGS`, with the tests deselected."""
+    return [*PYTEST_ARGS, *(x for t in deselect for x in ("--deselect", t))]
+
+
+def configure(modules: list[str], tests: list[str], deselect: list[str] | None = None) -> None:
+    """mutmut's settings in the tree's pyproject.toml: the modules, the tests, `PYTEST_ARGS` and
+    the tests deselected."""
+    only = []
+    for m in modules:
+        path = f"src/{m}"
+        only.append(path.rstrip("/") + "/*" if (RUN_DIR / path).is_dir() else path)
+    text = (RUN_DIR / "pyproject.toml").read_text()
+    text = re.sub(r"\n\[tool\.mutmut\][^\[]*", "\n", text)
+    text += (
+        "\n[tool.mutmut]\n"
+        'source_paths = ["src"]\n'
+        f"only_mutate = {json.dumps(only)}\n"
+        f"pytest_add_cli_args_test_selection = {json.dumps(tests)}\n"
+        f"pytest_add_cli_args = {json.dumps(pytest_args(deselect or []))}\n"
+        # Every session in a fork of a process that only imported the tests: in mutmut's fork
+        # mode the stats ran in the process the workers fork from, and they inherited what the
+        # tests left there (a thread pool, its thread gone in the fork).
+        'process_isolation = "forkserver"\n'
+        'also_copy = ["tests"]\n'
+    )
+    (RUN_DIR / "pyproject.toml").write_text(text)
+
+
+def lay_out_mutants(modules: list[str]) -> None:
+    """The tree's mutants/ as mutmut lays it out: with modules, their changes made (mutmut's own
+    generation, no test run); without, the tree's code as it is, with the tests and settings
+    mutmut copies beside it."""
+    if modules:
+        shown({}, generate=True)
+        return
+    shutil.rmtree(MUTANTS, ignore_errors=True)
+    for name in ("src", "tests"):
+        skip = shutil.ignore_patterns("__pycache__")
+        shutil.copytree(RUN_DIR / name, MUTANTS / name, ignore=skip)
+    for name in ("pyproject.toml", "uv.lock"):
+        if (RUN_DIR / name).exists():
+            shutil.copy2(RUN_DIR / name, MUTANTS / name)
+
+
+def mutants_env(mode: str = "stats") -> dict[str, str]:
+    """The environment mutmut's sessions run in: mutants/' code ahead of the installed one, and
+    mutmut's mode (its stats, "stats"; its clean run, ""), without the checkout's environment."""
+    env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
+    env = {**env, "MUTANT_UNDER_TEST": mode, "PY_IGNORE_IMPORTMISMATCH": "1",
+           "PYTHONPATH": str(MUTANTS / "src")}  # fmt: skip
+    return with_plugins(env)
+
+
+def tree_env() -> dict[str, str]:
+    """The environment of a session on the checkout's tree, outside any mutmut mode."""
+    env = {k: v for k, v in os.environ.items() if k != "MUTANT_UNDER_TEST"}
+    return with_plugins(env)
+
+
+def reported(what: str, args: list[str], cwd: Path, python: str, env: dict) -> dict[str, str]:
+    """One pytest session, and what failed in it as `mutation_report` writes it: with `what`
+    "collect", the test files that fail to collect; with "tests", the tests that fail."""
+    WORK.mkdir(parents=True, exist_ok=True)
+    out = WORK / f"{what}-failed.json"
+    out.unlink(missing_ok=True)
+    var = "MUTATION_COLLECT_FAILED" if what == "collect" else "MUTATION_FAILED"
+    cmd = [python, "-m", "pytest", *args]  # PYTEST_ARGS among them, with mutation_report
+    r = subprocess.run(cmd, cwd=cwd, env={**env, var: str(out)}, capture_output=True, text=True)  # noqa: S603
+    # 0: all passed or collected; 1: some tests failed; 2: some files failed to collect; 5: none
+    # to run. Else pytest itself failed (a usage error, conftest not loading), which no test's
+    # drop answers.
+    ok = (0, 2, 5) if what == "collect" else (0, 1, 5)
+    if r.returncode not in ok or not out.exists():
+        said = "\n".join((r.stdout + r.stderr).strip().splitlines()[-20:])
+        raise RuntimeError(f"pytest in {cwd} exited {r.returncode}:\n{said}")
+    got = json.loads(out.read_text())
+    out.unlink()
+    return got if what == "collect" else got["failed"]
+
+
+def collect_failures(tests: list[str], cwd: Path, python: str, env: dict) -> dict[str, str]:
+    """The test files that fail to collect, each with its error: one pytest session over them
+    all, as mutmut's stats run them but going on past an error."""
+    if not tests:
+        return {}
+    return reported("collect", [*COLLECT_ARGS, *tests, *PYTEST_ARGS], cwd, python, env)
+
+
+def uncollected(tests: list[str], modules: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """The test files that fail to collect in mutants/, laid out as for a run of `modules`: those
+    that collect on the checkout's tree (mutants/' doing, so dropped) and those that fail there
+    too (a real failure), each with its error. A local run tests only what is committed, so the
+    checkout's tree holds the same tests."""
+    lay_out_mutants(modules)
+    in_mutants = collect_failures(tests, MUTANTS, tree_python(), mutants_env())
+    on_tree = collect_failures(sorted(in_mutants), PROJECT, sys.executable, tree_env())
+    dropped = {f: e for f, e in in_mutants.items() if f not in on_tree}
+    return dropped, on_tree
+
+
+def failing_in_mutants(tests: list[str], deselect: list[str], seen: dict) -> dict[str, str]:
+    """The tests that fail in mutants/, run in the mode mutmut's session that failed ran them
+    (`seen`, as `mutation_report` wrote it), going on past a failure so every one is found; with
+    the one mutmut saw."""
+    args = [*TEST_ARGS, *tests, *pytest_args(deselect)]
+    found = reported("tests", args, MUTANTS, tree_python(), mutants_env(seen["mode"]))
+    return {**seen["failed"], **found}
+
+
+def failing_on_tree(tests: list[str]) -> dict[str, str]:
+    """Of these tests, those that fail on the checkout's tree too, each run once there."""
+    if not tests:
+        return {}
+    return reported("tests", [*TEST_ARGS, *tests, *PYTEST_ARGS], PROJECT, sys.executable,
+                    tree_env())  # fmt: skip
+
+
+def short(error: str) -> str:
+    """An error in brief: the test file's own last line in its traceback, and the exception."""
+    lines = [x.strip() for x in error.strip().splitlines() if x.strip()]
+    own = [i for i, x in enumerate(lines) if x.startswith('File "') and "/tests/" in x]
+    kept = lines[own[-1] : own[-1] + 2] if own else []
+    kept += [x for x in lines[-1:] if x not in kept]
+    return "\n".join(f"    {x}" for x in kept)
+
+
+LAID_OUT = "reads a path the run's tree doesn't hold (one git ignores, or made outside the tests)"
+
+
+def kind_of(error: str, ran: bool = False) -> str:
+    """A guess at why a test fails in mutants/ alone, from its error, for the unfit list: as it
+    collects, or (`ran`) as it runs."""
+    if "CalledProcessError" in error and "git" in error:
+        return "asks git about a path mutants/ holds outside the repository's files"
+    if "getsource" in error or "mutmut" in error:
+        return "reads a module's source, which mutants/ holds as mutmut's rewrite"
+    if "FileNotFoundError" in error or "No such file or directory" in error:
+        return LAID_OUT
+    if "ModuleNotFoundError" in error or "ImportError" in error:
+        return "imports what mutants/ doesn't hold"
+    if ran:
+        return "fails in mutants/ alone (see its error)"
+    return "fails to collect in mutants/ alone (see its error)"
+
+
+def said_dropped(dropped: dict[str, str], lead: str = "dropped", ran: bool = False) -> str:
+    """Each dropped test with its error in brief and the unfit list's entry it suggests: the test
+    itself is left as it is, for whoever runs it to settle (SKILL.md, *Tests a run can't use*)."""
+    out = []
+    how = ("fails in mutants/ and passes on the tree" if ran else
+           "fails to collect in mutants/ and collects on the tree")  # fmt: skip
+    for f, error in sorted(dropped.items()):
+        out.append(f"{lead} {f}: it {how}")
+        out.append(short(error))
+        kind = kind_of(error, ran)
+        out.append(f'  suggested for the unfit list ({config_name()}): "{f}" = "{kind}"')
+        if kind == LAID_OUT:  # a file the tests need that the tree's install could make
+            out.append(f"  or made in the run's tree by {config_name()}'s install commands")
+    return "\n".join(out) + "\n"
+
+
+def said_failing(failing: dict[str, str], ran: bool = False) -> str:
+    how = "fails on the tree too" if ran else "fails to collect on the tree too"
+    return "".join(f"{f} {how}: a real failure\n{short(e)}\n" for f, e in sorted(failing.items()))
+
+
+def preflight(args) -> int:
+    """The tree made as a run makes it, and every test file a job may use collected in its
+    mutants/ as mutmut's stats collect them: each that fails named, with why, before any job
+    runs."""
+    tests = [f"tests/{f.name}" for f in fast_tests()]
+    refuse_dirty(under_test(args.modules, tests))
+    began = time.monotonic()
+    make_tree()
+    made = time.monotonic()
+    configure(args.modules, tests, unfit_ids())
+    dropped, failing = uncollected(tests, args.modules)
+    took = f"{time.monotonic() - made:.0f} s, after the tree's {made - began:.0f} s"
+    print(said_dropped(dropped, "a run drops") if dropped else "", end="")
+    print(said_failing(failing), end="")
+    bad = len(dropped) + len(failing)
+    if bad:
+        print(f"{bad} of {len(tests)} test files fail to collect in mutants/ ({took})")
+        return 1
+    print(f"every one of {len(tests)} test files collects in mutants/ ({took})")
+    return 0
+
+
+# ---- a run -------------------------------------------------------------------------------------
+
+
+def _mutmut_pids() -> list[int]:
+    """This checkout's mutmut and its workers, still running: they rename themselves
+    `mutmut: <change>`, and another checkout's run is in its own tree."""
+    out = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode()
+            if not (cmd.startswith("mutmut: ") or "/bin/mutmut run" in cmd):
+                continue
+            if Path(f"/proc/{pid}/cwd").resolve().is_relative_to(RUN_DIR.resolve()):
+                out.append(int(pid))
+        except OSError:
+            continue
+    return out
+
+
+def _pss_gb() -> float:
+    """The run's memory: mutmut and its workers, each page shared counted once (PSS)."""
+    total = 0
+    for pid in _mutmut_pids():
+        try:
+            for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
+                if line.startswith("Pss:"):
+                    total += int(line.split()[1])
+        except OSError:
+            continue
+    return total / 1024 / 1024
+
+
+def _own_gb(pid: int) -> float:
+    """What a worker has written of its own: its private pages, not those it shares."""
+    total = 0
+    for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
+        if line.startswith(("Private_Clean:", "Private_Dirty:")):
+            total += int(line.split()[1])
+    return total / 1024 / 1024
+
+
+def _workers() -> dict[int, tuple[str, float]]:
+    """This run's workers still running: each one's change and its own memory."""
+    out = {}
+    for pid in _mutmut_pids():
+        try:
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode()
+            if cmd.startswith("mutmut: "):
+                out[pid] = (cmd.removeprefix("mutmut: ").strip(), _own_gb(pid))
+        except OSError:
+            continue
+    return out
+
+
+def runaways(workers: dict[int, tuple[str, float]], cap: float) -> list[int]:
+    """The workers past the memory one change may use."""
+    return [pid for pid, (_, gb) in workers.items() if gb > cap]
+
+
+def mutmut_command(args) -> list[str]:
+    """The tree's mutmut over the changes `--only` and `--only-file` name, or every one."""
+    only = [
+        *(args.only or []),
+        *(Path(args.only_file).read_text().split() if args.only_file else []),
+    ]
+    return [str(RUN_DIR / ".venv" / "bin" / "mutmut"), "run", "--max-children", str(args.workers),
+            *only]  # fmt: skip
+
+
+def run_mutmut(args) -> tuple[int, bool]:
+    """The tree's mutmut from a fresh mutants/ (its map of the tests as they are), its memory
+    watched: its exit code, and whether it was stopped past the limit. What failed in its stats
+    or clean run is left in `FAILED`."""
+    shutil.rmtree(MUTANTS, ignore_errors=True)
+    FAILED.unlink(missing_ok=True)
+    env = with_plugins({**os.environ, "MUTATION_FAILED": str(FAILED)})
+    log = (WORK / "mutmut.log").open("w")
+    # The tree's own mutmut, with arguments from the command line it was run with.
+    proc = subprocess.Popen(mutmut_command(args), cwd=RUN_DIR, env=env, stdout=log,  # noqa: S603
+                            stderr=subprocess.STDOUT)  # fmt: skip
+    peak, largest, stopped = 0.0, 0.0, threading.Event()
+
+    def watch() -> None:
+        nonlocal peak, largest
+        while proc.poll() is None:
+            workers = _workers()
+            largest = max([largest, *(gb for _, gb in workers.values())])
+            for pid in runaways(workers, args.worker_limit):
+                name, gb = workers[pid]
+                print(f"stopped {name}: {gb:.1f} GB of its own, past {args.worker_limit:.1f} GB")
+                with contextlib.suppress(OSError):
+                    os.kill(pid, -OUT_OF_MEMORY)
+            gb = _pss_gb()
+            peak = max(peak, gb)
+            if gb > args.limit:
+                print(f"stopping: {gb:.1f} GB past the {args.limit:.0f} GB limit")
+                stopped.set()
+                proc.terminate()
+                return
+            time.sleep(5)
+
+    threading.Thread(target=watch, daemon=True).start()
+    while proc.poll() is None:
+        time.sleep(30)
+        print(f"  {_progress()}", flush=True)
+    log.close()
+    print(
+        f"peak memory {peak:.1f} GB (PSS), a worker's own at most {largest:.1f} GB; "
+        f"log: {WORK / 'mutmut.log'}"
+    )
+    return proc.returncode, stopped.is_set()
+
+
+def failed_in_mutmut() -> dict | None:
+    """What failed in mutmut's stats or clean run, as `mutation_report` wrote it, if a test did."""
+    if not FAILED.exists():
+        return None
+    seen = json.loads(FAILED.read_text())
+    return seen if seen["failed"] else None
+
+
+def run(args) -> int:
+    testmap = json.loads(Path(args.map).read_text()) if args.map else None
+    tests = tests_for(args.modules, args.tests or [], testmap)
+    print(f"mutating {', '.join(args.modules)}")
+    print(f"with {len(tests)} test files: {', '.join(t.removeprefix('tests/') for t in tests)}")
+    UNREACHED.unlink(missing_ok=True)
+    DROPPED.unlink(missing_ok=True)
+    if not tests:
+        # mutmut can't run without tests; every change is untested. `export` says so.
+        print("no test file reaches these modules (one run as a subprocess, say): nothing run")
+        shutil.rmtree(MUTANTS, ignore_errors=True)
+        for name in ("survivors.txt", "mutmut.log"):
+            (WORK / name).unlink(missing_ok=True)
+        UNREACHED.parent.mkdir(parents=True, exist_ok=True)
+        UNREACHED.write_text("\n".join(args.modules) + "\n")
+        return 0
+    refuse_dirty(under_test(args.modules, tests))
+    make_tree()
+    deselect = unfit_ids()
+    configure(args.modules, tests, deselect)
+    dropped, failing = uncollected(tests, [])
+    if failing:
+        print(said_failing(failing) + "stopped before mutmut: fix these first", end="")
+        return 1
+    if dropped:
+        said = said_dropped(dropped)
+        print(said, end="")
+        DROPPED.write_text(said)
+        tests = [t for t in tests if t not in dropped]
+        if not tests:
+            print("every test file was dropped: nothing run")
+            return 1
+        configure(args.modules, tests, deselect)
+    for _ in range(DROP_ROUNDS):
+        code, stopped = run_mutmut(args)
+        seen = None if stopped else failed_in_mutmut()
+        if seen is None:
+            break
+        # A test failed in mutmut's stats or clean run, which stop at the first: every test that
+        # fails in mutants/ is found, and each run once on the checkout's tree.
+        what = "stats" if seen["mode"] == "stats" else "clean run"
+        print(f"a test failed in mutmut's {what}: finding every test that fails in mutants/")
+        found = failing_in_mutants(tests, deselect, seen)
+        real = failing_on_tree(sorted(found))
+        if real:
+            print(said_failing(real, ran=True) + "stopped: fix these first", end="")
+            return 1
+        new = {t: e for t, e in found.items() if t not in deselect}
+        if not new:
+            print(f"mutmut's {what} failed, and no test fails in mutants/ run alone: see the log")
+            return 1
+        said = said_dropped(new, ran=True)
+        print(said, end="")
+        with DROPPED.open("a") as kept:
+            kept.write(said)
+        deselect = [*deselect, *sorted(new)]
+        configure(args.modules, tests, deselect)
+        print(f"mutmut again, without {len(new)} dropped")
+    else:
+        print(f"a test still fails in mutmut's stats or clean run after {DROP_ROUNDS} rounds")
+        return 1
+    summary(None)
+    return 1 if stopped else code
+
+
+def _progress() -> str:
+    try:
+        tail = (WORK / "mutmut.log").read_bytes()[-400:].decode(errors="replace")
+    except OSError:
+        return "starting"
+    lines = [x for x in tail.replace("\r", "\n").split("\n") if x.strip()]
+    return lines[-1].strip()[:100] if lines else "starting"
+
+
+# ---- outcomes and survivors --------------------------------------------------------------------
+
+
+def codes(src: Path) -> dict[str, dict[str, int | None]]:
+    """Each change's exit code from mutmut's .meta files under `src`, by file."""
+    out = {}
+    for meta in sorted(src.rglob("*.meta")):
+        rel = meta.relative_to(src).as_posix().removesuffix(".meta")
+        out[rel] = json.loads(meta.read_text())["exit_code_by_key"]
+    return out
+
+
+def outcomes(src: Path) -> tuple[dict[str, Counter], dict[str, Counter], list[str]]:
+    """A run's outcomes from mutmut's .meta files under `src`: by file, by function, and the
+    survivors' names."""
+    return counted(codes(src))
+
+
+def counted(by_file_codes: dict[str, dict[str, int | None]]):
+    """Exit codes by file as outcomes: by file, by function, and the survivors' names."""
+    by_file: dict[str, Counter] = defaultdict(Counter)
+    by_fn: dict[str, Counter] = defaultdict(Counter)
+    survivors = []
+    for rel, keys in by_file_codes.items():
+        for name, code in keys.items():
+            outcome = OUTCOME.get(code, "suspicious")
+            by_file[rel][outcome] += 1
+            by_fn[name.rsplit("__mutmut_", 1)[0]][outcome] += 1
+            if outcome == "survived":
+                survivors.append(name)
+    return by_file, by_fn, survivors
+
+
+def summary(_args) -> int:
+    """The outcomes by file and the survivors by function, and each survivor's change."""
+    by_file, by_fn, survivors = outcomes(MUTANTS / "src")
+    if not by_file:
+        print("no run yet")
+        return 1
+    print("\nby file: killed, timeout, survived, no tests, not run")
+    for rel, c in by_file.items():
+        print(f"  {rel:40} {c['killed']:5} {c['timeout']:4} {c['survived']:5} "
+              f"{c['no tests']:4} {c['not run']:5}")  # fmt: skip
+    print("\nsurvivors by function")
+    for fn, c in sorted(by_fn.items(), key=lambda x: -x[1]["survived"]):
+        if c["survived"]:
+            print(f"  {c['survived']:4} of {sum(c.values()):4}  {fn.removeprefix(PACKAGE + '.')}")
+    write_survivors(WORK / "survivors.txt", survivors, src_of(MUTANTS / "src"))
+    print(f"\n{len(survivors)} survivors; each change in {WORK / 'survivors.txt'}")
+    return 0
+
+
+def src_of(src: Path) -> dict[str, str]:
+    """Each change's file, as mutmut names it from the tree (src/pkg/x.py), by its .meta."""
+    return {n: f"src/{rel}" for rel, keys in codes(src).items() for n in keys}
+
+
+def shown(names: dict[str, str], generate: bool = False) -> dict[str, str]:
+    """`mutmut show`'s diff of each change, in one process in the tree (`mutation_diffs`); with
+    `generate`, of the tree's mutants made afresh."""
+    cmd = [tree_python(), str(PLUGINS / "mutation_diffs.py")]
+    asked = json.dumps({"generate": generate, "names": names})
+    r = subprocess.run(cmd, cwd=RUN_DIR, input=asked, capture_output=True, text=True, check=True)  # noqa: S603
+    return json.loads(r.stdout.rsplit("\n", 1)[-1])
+
+
+def write_survivors(path: Path, survivors: list[str], files: dict[str, str]) -> None:
+    """Each survivor's name and its diff's lines, as `diffs` reads them."""
+    got = shown({n: files[n] for n in survivors}) if survivors else {}
+    with path.open("w") as out:
+        for name in survivors:
+            out.write(f"# {name}\n" + "".join(x + "\n" for x in hunk(got.get(name, ""))))
+
+
+def hunk(shown: str) -> list[str]:
+    """The lines of `mutmut show`'s diff: those unchanged around the change (` `), removed
+    (`-`) and added (`+`), without its headers."""
+    lines = shown.splitlines()
+    at = next((i for i, x in enumerate(lines) if x.startswith("@@")), len(lines))
+    return [x for x in lines[at + 1 :] if x[:1] in (" ", "-", "+")]
+
+
+# ---- records -----------------------------------------------------------------------------------
+
+
+def counts(by_file: dict[str, Counter]) -> dict:
+    """Outcomes as a record keeps them: the totals, and each file's."""
+
+    def row(c: Counter) -> dict:
+        out = {k: c[k] for k in COUNTED[:-1]}
+        out["not run"] = sum(c.values()) - sum(out.values())
+        return out
+
+    whole = sum(by_file.values(), Counter())
+    return {**row(whole), "files": {f: row(c) for f, c in sorted(by_file.items())}}
+
+
+def blob(path: Path) -> str:
+    """A file's content as git names it, so a later checkout can tell whether it changed."""
+    cmd = [shutil.which("git") or "git", "hash-object", str(path)]
+    r = subprocess.run(cmd, capture_output=True, text=True, check=True)  # noqa: S603
+    return r.stdout.strip()
+
+
+def ran(module: str) -> Path:
+    """A module as the last run mutated it: the run's tree's, or the checkout's without one."""
+    there = RUN_DIR / "src" / module
+    return there if there.exists() else PROJECT / "src" / module
+
+
+def found_order(name: str) -> tuple[int, int]:
+    """A found bug's place in a record: a review's ids ("CR3-412") first, then issues ("#412"),
+    each by number."""
+    return (1, int(name[1:])) if name.startswith("#") else (0, int(name.split("-")[1]))
+
+
+def recorded(
+    record: dict, by_file: dict[str, Counter], first: bool, args, content: dict | None = None
+) -> dict:
+    """`record` with this run added: the first run's outcomes, modules and each one's content
+    as it ran (`first_content`, the checkout's unless given), or the settling run's outcomes,
+    its modules joined to the first's, pull request, bugs found, equivalents and each file's
+    content."""
+    out = dict(record)
+    if first:
+        out["first"] = counts(by_file)
+        out["modules"] = sorted(by_file)
+        here = [f for f in sorted(by_file) if ran(f).exists()]
+        out["first_content"] = content or {f: blob(ran(f)) for f in here}
+        return out
+    out["last"] = counts(by_file)
+    # A module the first run skipped as current, changed since, is the area's all the same.
+    out["modules"] = sorted({*out.get("modules", []), *by_file})
+    out["pr"] = args.pr
+    out["found"] = sorted({*out.get("found", []), *(args.found or [])}, key=found_order)
+    if args.equivalent is not None:
+        out["equivalent"] = args.equivalent
+    out["content"] = {f: blob(ran(f)) for f in out["modules"]}
+    return out
+
+
+@functools.cache
+def blob_at(repo: str, commit: str, rel: str) -> str:
+    """A module's content (its git blob id) at a run's commit, fetched from the run's repository
+    when the checkout lacks it."""
+    git = shutil.which("git") or "git"
+    spec = [git, "rev-parse", f"{commit}:{PROJECT_REL}/src/{rel}"]
+    r = subprocess.run(spec, cwd=ROOT, capture_output=True, text=True)  # noqa: S603
+    if r.returncode:
+        fetch = [git, "fetch", "--no-tags", "-q", f"https://github.com/{repo}", commit]
+        subprocess.run(fetch, cwd=ROOT, check=True)  # noqa: S603 - our own command
+        r = subprocess.run(spec, cwd=ROOT, capture_output=True, text=True, check=True)  # noqa: S603
+    return r.stdout.strip()
+
+
+def contents(dirs: list[Path]) -> tuple[dict[str, str], list[str]]:
+    """Each module's content in the commits its jobs ran on (`downloaded` keeps each run's),
+    those with nothing to change included, and the modules two of them saw differently: their
+    outcomes don't add up."""
+    seen: dict[str, set[str]] = defaultdict(set)
+    for d in dirs:
+        ran = json.loads((d.parent / "run.json").read_text())
+        named = json.loads((d / "job.json").read_text())["modules"].split()
+        for rel in {*codes(d / "src"), *named}:  # with those mutmut found nothing to change in
+            seen[rel].add(blob_at(ran["repo"], ran["commit"], rel))
+    one = {m: next(iter(b)) for m, b in sorted(seen.items()) if len(b) == 1}
+    return one, sorted(m for m, b in seen.items() if len(b) > 1)
+
+
+def merged(dirs: list[Path]) -> dict[str, dict[str, int | None]]:
+    """The exit codes of runs `export` kept, change by change: a later run's outcome over an
+    earlier one's, and an outcome over none (a job finishing what another left unrun mutates
+    the same modules, and runs only those changes)."""
+    out: dict[str, dict[str, int | None]] = defaultdict(dict)
+    for d in dirs:
+        for rel, keys in codes(d / "src").items():
+            for name, code in keys.items():
+                if code is not None or name not in out[rel]:
+                    out[rel][name] = code
+    return dict(out)
+
+
+def outcomes_of(dirs: list[Path]) -> tuple[dict[str, Counter], list[str]]:
+    """The outcomes by file and the survivors of runs `export` kept, together."""
+    by_file, _, survivors = counted(merged(dirs))
+    return by_file, survivors
+
+
+def record(args) -> int:
+    if args.from_:
+        by_file, _ = outcomes_of([Path(d) for d in args.from_])
+    else:
+        by_file, _, _ = outcomes(MUTANTS / "src")
+    if not by_file:
+        print("no run yet")
+        return 1
+    if not args.first and args.pr is None:
+        print("name the pull request the run is settled in: --pr N")
+        return 1
+    path = RECORDS / f"{args.name}.json"
+    old = json.loads(path.read_text()) if path.exists() else {"name": args.name}
+    if not args.first and "first" not in old:
+        print(f"{path.name} has no first run: record it with --first before settling")
+        return 1
+    new = recorded(old, by_file, args.first, args)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(new, indent=2) + "\n")
+    print(f"{path.relative_to(ROOT)}: the {'first' if args.first else 'settling'} run")
+    return 0
+
+
+def records() -> list[dict]:
+    """Every record, by name."""
+    return [json.loads(p.read_text()) for p in sorted(RECORDS.glob("*.json"))]
+
+
+# ---- modules, areas and the plan ----------------------------------------------------------------
+
+
+def code_lines(path: Path) -> int:
+    lines = path.read_text().splitlines()
+    return sum(1 for x in lines if x.strip() and not x.lstrip().startswith("#"))
+
+
+def project_modules() -> dict[str, int]:
+    """Each module a mutation run covers, with its code lines: not those the config excludes,
+    nor a file without code."""
+    out = {}
+    for p in sorted((PROJECT / "src" / PACKAGE).rglob("*.py")):
+        rel = p.relative_to(PROJECT / "src").as_posix()
+        if any(fnmatch.fnmatch(rel, x) for x in EXCLUDE):
+            continue
+        if n := code_lines(p):
+            out[rel] = n
+    return out
+
+
+def head_blobs() -> dict[str, str]:
+    """Each module's content at HEAD, as git names it: pkg/x.py → its blob id."""
+    cmd = [shutil.which("git") or "git", "ls-tree", "-r", "HEAD", "--",
+           f"{PROJECT_REL}/src/{PACKAGE}"]  # fmt: skip
+    r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=True)  # noqa: S603
+    out = {}
+    for line in r.stdout.splitlines():
+        meta, path = line.split("\t", 1)
+        out[path.removeprefix(f"{PROJECT_REL}/src/")] = meta.split()[2]
+    return out
+
+
+def current_modules() -> set[str]:
+    """The modules whose settled run is current: their content unchanged since. A run not yet
+    settled (no pull request) doesn't count."""
+    blobs = head_blobs()
+    runs: dict[str, bool] = {}
+    for r in records():
+        if not r.get("pr"):
+            continue
+        for m in r["modules"]:
+            runs[m] = r.get("content", {}).get(m) == blobs.get(m)
+    return {m for m, same in runs.items() if same}
+
+
+@functools.cache
+def _area_function():
+    module, _, name = (AREA_HOOK or "").partition(":")
+    return getattr(importlib.import_module(module), name) if AREA_HOOK else None
+
+
+def area_of(module: str) -> str:
+    """A module's area: the config's function's, or its first folder under the package; else
+    the default area."""
+    hook = _area_function()
+    if hook:
+        return hook(f"{PROJECT_REL}/src/{module}") or DEFAULT_AREA
+    parts = module.split("/")
+    return parts[1] if len(parts) > 2 else DEFAULT_AREA
+
+
+def pack(modules: dict[str, int], size: int) -> list[list[str]]:
+    """Modules in jobs of about `size` code lines, the largest first, each into the first job
+    with room; a module larger than `size` is a job of its own."""
+    jobs: list[tuple[int, list[str]]] = []
+    for m, n in sorted(modules.items(), key=lambda kv: (-kv[1], kv[0])):
+        for i, (total, ms) in enumerate(jobs):
+            if total + n <= size:
+                jobs[i] = (total + n, [*ms, m])
+                break
+        else:
+            jobs.append((n, [m]))
+    return [sorted(ms) for _, ms in jobs]
+
+
+def slug(area: str) -> str:
+    return area.removeprefix(AREA_PREFIX).replace("/", "-")
+
+
+def plan_jobs(modules: dict[str, int], areas: list[str], size: int, skip: set[str]) -> list[dict]:
+    """The baseline's jobs: each area's modules (of those the globs name) packed by size."""
+    by_area: dict[str, dict[str, int]] = defaultdict(dict)
+    for m, n in modules.items():
+        area = area_of(m)
+        if m in skip or not any(fnmatch.fnmatch(area, a) for a in areas):
+            continue
+        by_area[area][m] = n
+    out = []
+    for area in sorted(by_area):
+        for k, ms in enumerate(pack(by_area[area], size), 1):
+            lines = sum(by_area[area][m] for m in ms)
+            out.append({"name": f"{slug(area)}-{k}", "area": area, "lines": lines,
+                        "size": f"{lines} lines", "modules": " ".join(ms)})  # fmt: skip
+    return out
+
+
+def changes_of(modules: list[str]) -> dict[str, list[str]]:
+    """Each module's changes, by name, as mutmut makes them in the tree: its own generation,
+    no test run, so they are the changes a run of the same code and mutmut makes."""
+    refuse_dirty(under_test(modules, []))
+    make_tree()
+    configure(modules, [])
+    shown({}, generate=True)
+    # The .meta files sit beside mutants/' own src: `src/pkg/x.py`.
+    return {rel.removeprefix("src/"): list(keys) for rel, keys in codes(MUTANTS).items()}
+
+
+def split_jobs(
+    jobs: list[dict], changes: dict[str, list[str]], parallel: int, least: int
+) -> tuple[list[dict], dict[str, list[str]]]:
+    """A full run's jobs, each of more changes than its share split: the share is the run's
+    changes over the jobs it may run at once, never under `least`, and a split job's changes
+    are dealt out (one function's spread) to jobs named as round 0 of its rest
+    (`loans-1.r0-1`), which run only theirs. `changes` holds the jobs a test reaches."""
+    total = sum(len(these) for these in changes.values())
+    share = max(least, -(-total // parallel))
+    out: list[dict] = []
+    names: dict[str, list[str]] = {}
+    for job in jobs:
+        these = changes.get(job["name"], [])
+        if len(these) <= share:
+            out.append(job)
+            continue
+        parts = -(-len(these) // share)
+        for k in range(parts):
+            name = f"{job['name']}.r0-{k + 1}"
+            names[name] = these[k::parts]
+            out.append({**job, "name": name, "lines": 0, "size": f"{len(names[name])} changes",
+                        "only": f"{name}.txt"})  # fmt: skip
+    return out, names
+
+
+def added_lines(base: str, module: str) -> set[str]:
+    """The lines the module has gained since `base`, stripped: what a change must sit on."""
+    d = subprocess.run(  # noqa: S603 - our own command
+        ["git", "diff", "-U0", base, "--", f"{PROJECT_REL}/src/{module}"],  # noqa: S607
+        cwd=ROOT, capture_output=True, text=True, check=True,
+    ).stdout  # fmt: skip
+    return {x[1:].strip() for x in d.splitlines() if x.startswith("+") and not x.startswith("+++")}
+
+
+def on_added(diff: str, added: set[str]) -> bool:
+    """Whether a change's diff touches only added lines: every line it takes away is one of
+    them (a fix's run covers what it wrote)."""
+    gone = [
+        x[1:].strip() for x in diff.splitlines() if x.startswith("-") and not x.startswith("---")
+    ]
+    gone = [x for x in gone if x]
+    return bool(gone) and all(x in added for x in gone)
+
+
+def changed_jobs(base: str) -> tuple[list[dict], dict[str, list[str]]]:
+    """Jobs for the changes on the lines written since `base`, a module's at a time (its own
+    tests alone, so a job's first full test run is short), each of about `CHANGED_PER_JOB`
+    changes dealt out across its functions."""
+    files = subprocess.run(  # noqa: S603 - our own command
+        ["git", "diff", "--name-only", base, "--", f"{PROJECT_REL}/src"],  # noqa: S607
+        cwd=ROOT, capture_output=True, text=True, check=True,
+    ).stdout.split()  # fmt: skip
+    modules = project_modules()
+    changed = [f.removeprefix(f"{PROJECT_REL}/src/") for f in files]
+    changed = [m for m in changed if m in modules]
+    if not changed:
+        return [], {}
+    named = {n: f"src/{m}" for m, these in changes_of(changed).items() for n in these}
+    diffs = shown(named)
+    added = {m: added_lines(base, m) for m in changed}
+    by_area: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for n, f in sorted(named.items()):
+        m = f.removeprefix("src/")
+        if on_added(diffs.get(n, ""), added.get(m, set())):
+            by_area[area_of(m)][m].append(n)
+    jobs: list[dict] = []
+    names: dict[str, list[str]] = {}
+    for area, mods in sorted(by_area.items()):
+        k = 0
+        for m, these in sorted(mods.items()):
+            parts = max(1, -(-len(these) // CHANGED_PER_JOB))
+            for part in range(parts):
+                k += 1
+                name = f"{slug(area)}.c-{k}"
+                names[name] = these[part::parts]  # dealt out: one function's spread
+                jobs.append({"name": name, "area": area, "lines": 0,
+                             "size": f"{len(names[name])} changes", "modules": m,
+                             "only": f"{name}.txt"})  # fmt: skip
+    return jobs, names
+
+
+def plan(args) -> int:
+    if args.changed:
+        jobs, names = changed_jobs(args.changed)
+        write_changes(Path(args.rest_dir), names)
+        print(json.dumps(jobs))
+        print(f"{len(jobs)} jobs, {sum(len(x) for x in names.values())} changes", file=sys.stderr)
+        return 0
+    if args.rest:
+        given = downloaded(args.rest)
+        if args.jobs:  # only these baseline jobs' unrun changes: another's are under way
+            given = {n: d for n, d in given.items() if source_of(n) in args.jobs}
+        jobs, names = rest_jobs(given)
+        write_changes(Path(args.rest_dir), names)
+        print(json.dumps(jobs))
+        print(f"{len(jobs)} jobs, {sum(len(x) for x in names.values())} changes", file=sys.stderr)
+        return 0
+    modules = project_modules()
+    if args.modules:
+        modules = {m: n for m, n in modules.items() if m in args.modules}
+    skip = set() if args.all or args.modules else current_modules()
+    jobs = plan_jobs(modules, args.areas, args.size, skip)
+    if args.jobs:  # an earlier run's jobs again: the same tree's plan names them the same
+        again = {source_of(n) for n in args.jobs}  # a split job's part: its job, whole again
+        unknown = sorted(again - {j["name"] for j in jobs})
+        if unknown:
+            print(f"not in the plan: {' '.join(unknown)}", file=sys.stderr)
+            return 1
+        jobs = [j for j in jobs if j["name"] in again]
+    total = sum(j["lines"] for j in jobs)
+    if args.parallel:
+        testmap = TESTMAP / "map.json"
+        reach = json.loads(testmap.read_text()) if testmap.exists() else None
+        reached = [j for j in jobs if tests_for(j["modules"].split(), [], reach)]
+        made = changes_of([m for j in reached for m in j["modules"].split()]) if reached else {}
+        changes = {j["name"]: [n for m in j["modules"].split() for n in made.get(m, [])]
+                   for j in reached}  # fmt: skip
+        jobs, names = split_jobs(jobs, changes, args.parallel, args.least)
+        write_changes(Path(args.rest_dir), names)
+    print(json.dumps(jobs))
+    print(f"{len(jobs)} jobs, {total} code lines", file=sys.stderr)
+    return 0
+
+
+def write_changes(out: Path, names: dict[str, list[str]]) -> None:
+    """Each job's changes, one a line, for `run --only-file`."""
+    out.mkdir(parents=True, exist_ok=True)
+    for name, these in names.items():
+        (out / f"{name}.txt").write_text("\n".join(these) + "\n")
+
+
+# ---- the test map ------------------------------------------------------------------------------
+
+
+def testrun(_args) -> int:
+    """The fast tests under coverage, each test's file its context: one part of the map."""
+    TESTMAP.mkdir(parents=True, exist_ok=True)
+    env = with_plugins({**os.environ, "COVERAGE_FILE": str(TESTMAP / ".coverage"),
+                        "COVERAGE_CORE": "ctrace"})  # fmt: skip
+    files = [f"tests/{f.name}" for f in fast_tests()]
+    cmd = [sys.executable, "-m", "coverage", "run", "-m", "pytest", "-q", *TESTRUN_ARGS,
+           "-p", "mutation_testmap", *files]  # fmt: skip
+    # A failing test still maps what it reached; the project's checks are where tests must pass.
+    r = subprocess.run(cmd, cwd=PROJECT, env=env)  # noqa: S603 - our own command
+    print(f"tests exited {r.returncode}")
+    return 0
+
+
+def testmap(_args) -> int:
+    """The parts' measurements combined: each module's reaching test files, in map.json."""
+    import coverage
+
+    data_file = TESTMAP / ".coverage"
+    cov = coverage.Coverage(data_file=str(data_file))
+    cov.combine([str(TESTMAP)], keep=False)
+    data = coverage.CoverageData(basename=str(data_file))
+    data.read()
+    out: dict[str, list[str]] = {}
+    inside = f"/src/{PACKAGE}/"
+    for f in data.measured_files():
+        if inside not in f:
+            continue
+        rel = f"{PACKAGE}/" + f.split(inside, 1)[1]
+        reach = set().union(*data.contexts_by_lineno(f).values())
+        out[rel] = sorted(c for c in reach if c.startswith("tests/"))
+    (TESTMAP / "map.json").write_text(json.dumps(dict(sorted(out.items())), indent=1) + "\n")
+    print(f"{TESTMAP / 'map.json'}: {len(out)} modules")
+    return 0
+
+
+# ---- a CI job's run, kept; the rest of its changes ----------------------------------------------
+
+
+def export(args) -> int:
+    """The last run's outcomes (mutmut's .meta files), survivors, drops and log, in `dir`. A run
+    stopped by the job's time limit is stopped here for good first; what it finished is kept,
+    since mutmut saves each outcome as it comes."""
+    for pid in _mutmut_pids():
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+    out = Path(args.dir)
+    out.mkdir(parents=True, exist_ok=True)
+    src = MUTANTS / "src"
+    for meta in src.rglob("*.meta"):
+        at = out / "src" / meta.relative_to(src)
+        at.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(meta, at)
+    by_file, _, survivors = outcomes(src)
+    # Each survivor's change: from its summary, or, a run stopped before it, from its mutants;
+    # its name always.
+    if (WORK / "survivors.txt").exists():
+        shutil.copy2(WORK / "survivors.txt", out / "survivors.txt")
+    else:
+        try:
+            write_survivors(out / "survivors.txt", survivors, src_of(src))
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            (out / "survivors.txt").write_text("".join(f"# {n}\n" for n in survivors))
+    for kept in (WORK / "mutmut.log", DROPPED):
+        if kept.exists():
+            shutil.copy2(kept, out / kept.name)
+    job = {"name": args.name, "area": args.area, "modules": args.modules}
+    if UNREACHED.exists():
+        job["unreached"] = True
+    (out / "job.json").write_text(json.dumps(job) + "\n")
+    changes = sum(sum(c.values()) for c in by_file.values())
+    print(f"{out}: {changes} changes, {len(survivors)} survivors")
+    return 0
+
+
+# A job's changes left unrun are run by later jobs, each given as many as its time allows by
+# mutmut's estimates. mutmut runs a job's changes the quickest first, so those left are the
+# slowest: each at least the slowest it reached (its estimate is a change's worst case, every
+# one of its tests run, as for a survivor). A killed change stops at its first failing test, and
+# fewer than half survive, so a job is given twice what its worst case allows. An estimate is
+# its tests' time alone, not a change's session around them, so no more than half what the
+# slowest job of its latest round finished in the same time either (those left are slower than
+# those it reached): the first run, then the round that left them. A job that runs out of time
+# again leaves the rest to the next round.
+
+
+def source_of(name: str) -> str:
+    """The baseline job a job finishing its changes belongs to (`auth-1.r2-3`: auth-1's)."""
+    return name.split(".r", 1)[0]
+
+
+def round_of(name: str) -> int:
+    """The round of a job finishing its changes (`auth-1.r2-3`: 2), 0 for the baseline job's."""
+    m = re.search(r"\.r(\d+)-\d+$", name)
+    return int(m.group(1)) if m else 0
+
+
+def pace(named: list[tuple[str, Path]]) -> int:
+    """The fewest changes a job of the latest round that finished any finished in its time."""
+    by_round: dict[int, list[int]] = defaultdict(list)
+    for name, d in named:
+        if n := sum(c is not None for keys in merged([d]).values() for c in keys.values()):
+            by_round[round_of(name)].append(n)
+    return min(by_round[max(by_round)]) if by_round else 0
+
+
+def slowest(dirs: list[Path]) -> float:
+    """The largest of mutmut's estimates, in seconds, in the runs `export` kept."""
+    most = 0.0
+    for d in dirs:
+        for meta in (d / "src").rglob("*.meta"):
+            est = json.loads(meta.read_text()).get("estimated_durations_by_key") or {}
+            most = max([most, *est.values()])
+    return most
+
+
+def rest_jobs(jobs: dict[str, Path]) -> tuple[list[dict], dict[str, list[str]]]:
+    """Jobs for the changes the runs left unrun, each baseline job's split by its estimates,
+    and each new job's changes."""
+    by_source: dict[str, list[tuple[str, Path]]] = defaultdict(list)
+    for name, d in jobs.items():
+        by_source[source_of(name)].append((name, d))
+    out: list[dict] = []
+    names: dict[str, list[str]] = {}
+    for source, named in sorted(by_source.items()):
+        dirs = [d for _, d in named]
+        first = json.loads((dirs[0] / "job.json").read_text())
+        if first.get("unreached"):
+            continue
+        if ran_nothing(dirs):  # its setup failed: run again by name once the cause is fixed
+            print(f"{source} ran nothing: run it again by name", file=sys.stderr)
+            continue
+        unrun = sorted(n for keys in merged(dirs).values() for n, c in keys.items() if c is None)
+        if not unrun:
+            continue
+        worst = slowest(dirs)
+        each = int(2 * REST_MINUTES * 60 * REST_WORKERS / worst) if worst else len(unrun)
+        each = min(each, int(pace(named) * REST_MINUTES / JOB_MINUTES / 2))
+        parts = max(1, -(-len(unrun) // max(1, each)))
+        r = max(round_of(n) for n, _ in named) + 1
+        for k in range(parts):
+            these = unrun[k::parts]  # dealt out, so one function's changes are spread
+            name = f"{source}.r{r}-{k + 1}"
+            names[name] = these
+            out.append({"name": name, "area": first["area"], "lines": 0,
+                        "size": f"{len(these)} changes", "modules": first["modules"],
+                        "only": f"{name}.txt"})  # fmt: skip
+    if len(out) > MATRIX:
+        print(f"{len(out) - MATRIX} jobs wait for the next round", file=sys.stderr)
+        out = out[:MATRIX]
+        names = {j["name"]: names[j["name"]] for j in out}
+    return out, names
+
+
+# ---- gathering CI runs -------------------------------------------------------------------------
+
+
+def head_of(repo: str, run: str) -> str:
+    """The commit a workflow run ran."""
+    view = [shutil.which("gh") or "gh", "run", "view", run, "-R", repo,
+            "--json", "headSha", "-q", ".headSha"]  # fmt: skip
+    return subprocess.run(view, capture_output=True, text=True, check=True).stdout.strip()  # noqa: S603
+
+
+def downloaded(runs: list[str]) -> dict[str, Path]:
+    """The workflow runs' artifacts, downloaded once, by job name: a job run again in a later
+    run replaces the earlier one."""
+    jobs: dict[str, Path] = {}
+    for given in runs:
+        repo, _, run = given.rpartition(":")  # owner/repo:run for a fork's run
+        repo = repo or REPO
+        if not repo:
+            raise Refused(f"run {run}: name its repository (owner/repo:{run}) or set config.repo")
+        dest = SCRATCH / "mutate-ci" / run
+        if not dest.exists():
+            gh = [shutil.which("gh") or "gh", "run", "download", run, "-R", repo,
+                  "-p", "mutation-*", "-D", str(dest)]  # fmt: skip
+            subprocess.run(gh, check=True)  # noqa: S603 - our own command
+        if not (dest / "run.json").exists():  # the commit it ran, for each module's content
+            ran = {"repo": repo, "run": run, "commit": head_of(repo, run)}
+            (dest / "run.json").write_text(json.dumps(ran) + "\n")
+        for job in sorted(dest.glob("*/job.json")):
+            jobs[json.loads(job.read_text())["name"]] = job.parent
+    return jobs
+
+
+def diffs(dirs: list[Path]) -> dict[str, list[str]]:
+    """Each survivor's lines of `mutmut show`'s diff, by name, from the jobs' survivors.txt
+    (a later job's over an earlier one's: the same code, so the same change)."""
+    out: dict[str, list[str]] = {}
+    for d in dirs:
+        f = d / "survivors.txt"
+        lines: list[str] = []
+        for x in f.read_text().splitlines() if f.exists() else []:
+            if x.startswith("# "):
+                lines = out[x[2:].split(":")[0].strip()] = []
+            else:
+                lines.append(x)
+    return out
+
+
+@functools.cache
+def source(content: str) -> str:
+    """A file's text by its git blob id."""
+    cmd = [shutil.which("git") or "git", "cat-file", "-p", content]
+    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=True).stdout  # noqa: S603
+
+
+def function_of(name: str) -> str:
+    """The function a change is in, from mutmut's name for it: `x__show__mutmut_8` is
+    `_show`, `xǁSpanǁholds__mutmut_7` is `Span.holds`."""
+    key = re.sub(r"__mutmut_\d+$", "", name.rsplit(".", 1)[1])
+    return ".".join(key[1:].split("ǁ")[1:]) if key.startswith("xǁ") else key[2:]
+
+
+def line_of(text: str, function: str, diff: list[str]) -> int | None:
+    """The line of a module where a change's first removed line is: where its unchanged and
+    removed lines are found in its function, when found there once."""
+    tree = ast.parse(text)
+    *owner, fn = function.split(".")
+    body = tree.body
+    for cls in owner:
+        body = next((n.body for n in body if isinstance(n, ast.ClassDef) and n.name == cls), [])
+    node = next((n for n in body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
+                 and n.name == fn), None)  # fmt: skip
+    old = [x for x in diff if x[:1] in (" ", "-")]
+    first = next((i for i, x in enumerate(old) if x[:1] == "-"), None)
+    if node is None or first is None:
+        return None
+    start = (node.decorator_list[0].lineno if node.decorator_list else node.lineno) - 1
+    lines = [x.strip() for x in text.splitlines()[start : node.end_lineno]]
+    want = [x[1:].strip() for x in old]  # mutmut prints a method's code dedented
+    at = [i for i in range(len(lines) - len(want) + 1) if lines[i : i + len(want)] == want]
+    return start + at[0] + first + 1 if len(at) == 1 else None
+
+
+def survivor_entries(
+    dirs: list[Path], content: dict[str, str], made: dict[str, list[str]] | None = None
+) -> list[dict]:
+    """The surviving changes of runs `export` kept, each with its module, function, line and
+    the lines it removed and added, in the module's order; a change the jobs kept no diff of
+    takes it from `made` (`remade`)."""
+    by_name = {n: rel for rel, keys in merged(dirs).items() for n, c in keys.items() if c == 0}
+    kept = diffs(dirs)
+    out = []
+    for name, rel in by_name.items():
+        diff = kept.get(name) or (made or {}).get(name, [])
+        function = function_of(name)
+        found = diff and rel in content
+        out.append({
+            "name": name, "module": rel, "function": function,
+            "line": line_of(source(content[rel]), function, diff) if found else None,
+            "removed": [x[1:] for x in diff if x[:1] == "-"],
+            "added": [x[1:] for x in diff if x[:1] == "+"],
+        })  # fmt: skip
+    number = lambda e: int(e["name"].rsplit("_", 1)[1])  # noqa: E731
+    return sorted(out, key=lambda e: (e["module"], e["line"] or 0, e["function"], number(e)))
+
+
+def unshown(dirs: list[Path]) -> dict[str, str]:
+    """The survivors the jobs kept no diff of (a job stopped before its summary), by file."""
+    kept = diffs(dirs)
+    return {n: rel for rel, keys in merged(dirs).items() for n, c in keys.items()
+            if c == 0 and not kept.get(n)}  # fmt: skip
+
+
+def remade(missing: dict[str, str], content: dict[str, str]) -> dict[str, list[str]]:
+    """The diffs of survivors no job kept, from mutmut's mutants made again in a tree of HEAD:
+    the same code and mutmut name the same changes. A module whose code at HEAD is no longer
+    what the runs mutated is left out."""
+    at_head = head_blobs()
+    same = {f for f in set(missing.values()) if f in at_head and content.get(f) == at_head[f]}
+    asked = {n: f"src/{f}" for n, f in missing.items() if f in same}
+    if not asked:
+        return {}
+    make_tree()
+    configure(sorted(same), [])
+    got = shown(asked, generate=True)
+    print(f"{len(asked)} survivors' changes made again from mutmut's mutants of HEAD")
+    return {n: hunk(d) for n, d in got.items() if d}
+
+
+def ran_nothing(dirs: list[Path]) -> bool:
+    """Whether a job `export` kept, with those finishing its changes, was stopped before its
+    first change had an outcome."""
+    by_file, _ = outcomes_of(dirs)
+    return not any(c[k] for c in by_file.values() for k in COUNTED[:-1])
+
+
+def gather(args) -> int:
+    """Baseline runs' artifacts downloaded, each area's first run recorded as `baseline-<area>`,
+    and its survivors kept for the sweep. A job run again in a later run replaces the earlier
+    one, and the jobs finishing a job's changes add theirs to its; an area with a job that ran
+    nothing (stopped before its first change, with nothing finished for it since) is not
+    recorded."""
+    jobs = downloaded(args.run)
+    by_area: dict[str, list[Path]] = defaultdict(list)
+    for d in jobs.values():
+        by_area[json.loads((d / "job.json").read_text())["area"]].append(d)
+    unreached = [
+        d for d in jobs.values() if json.loads((d / "job.json").read_text()).get("unreached")
+    ]
+    print("area: changes, killed, survived, no tests, not run")
+    unrun: list[str] = []
+    differ: list[str] = []
+    kept: list[tuple[str, list[Path], dict[str, str]]] = []
+    for area, dirs in sorted(by_area.items()):
+        by_file, _ = outcomes_of(dirs)
+        c = counts(by_file)
+        total = sum(c[k] for k in COUNTED)
+        print(f"  {area:22} {total:6} {c['killed'] + c['timeout']:6} {c['survived']:6} "
+              f"{c['no tests']:5} {c['not run']:5}")  # fmt: skip
+        by_source: dict[str, list[Path]] = defaultdict(list)
+        for d in dirs:
+            if d not in unreached:
+                by_source[source_of(json.loads((d / "job.json").read_text())["name"])].append(d)
+        empty = [s for s, ds in sorted(by_source.items()) if ran_nothing(ds)]
+        if empty:
+            unrun += empty
+            continue
+        content, mixed = contents([d for d in dirs if d not in unreached])
+        if mixed:  # the runs saw different code: its outcomes don't add up
+            differ += mixed
+            continue
+        kept.append((area, dirs, content))
+        if not args.no_record:
+            name = f"baseline-{slug(area)}"
+            path = RECORDS / f"{name}.json"
+            old = json.loads(path.read_text()) if path.exists() else {"name": name}
+            path.parent.mkdir(parents=True, exist_ok=True)
+            new = recorded(old, by_file, True, args, content)
+            path.write_text(json.dumps(new, indent=2) + "\n")
+    # The diffs no job kept, made again at once for every area, then each area's survivors.
+    missing = {n: f for _, dirs, _ in kept for n, f in unshown(dirs).items()}
+    made = remade(missing, {f: b for _, _, c in kept for f, b in c.items()}) if missing else {}
+    keep = BASELINE if args.no_record else RECORDS / "survivors"  # an area's to a file
+    keep.mkdir(parents=True, exist_ok=True)
+    for area, dirs, content in kept:
+        found = survivor_entries(dirs, content, made)
+        lines = ",\n".join(json.dumps(e, ensure_ascii=False) for e in found)
+        (keep / f"{slug(area)}.json").write_text(f"[\n{lines}\n]\n")
+    print(f"survivors by area in {keep}")
+    for d in unreached:
+        job = json.loads((d / "job.json").read_text())
+        print(f"no test file reaches {job['modules']} ({job['area']}): for its sweep")
+    if unrun:
+        print(f"ran nothing, so their areas are not recorded: {' '.join(sorted(unrun))}")
+    if differ:
+        print("changed between the runs, so their areas are not recorded (run them again on "
+              f"one commit): {' '.join(differ)}")  # fmt: skip
+    return 1 if unrun or differ else 0
+
+
+# ---- the baseline's loop, and staleness ---------------------------------------------------------
+
+
+def gh(*args: str) -> str:
+    cmd = [shutil.which("gh") or "gh", *args]
+    return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout  # noqa: S603
+
+
+def dispatch(repo: str, ref: str, inputs: dict[str, str]) -> str:
+    """Starts the mutation workflow; its run's id."""
+    since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
+    fields = [x for k, v in inputs.items() if v for x in ("-f", f"{k}={v}")]
+    out = gh("workflow", "run", WORKFLOW, "-R", repo, "--ref", ref, *fields)
+    if m := re.search(r"/actions/runs/(\d+)", out):
+        return m.group(1)
+    for _ in range(20):  # an older gh prints no link: the newest dispatch since
+        time.sleep(6)
+        listed = json.loads(gh("run", "list", "-R", repo, "--workflow", WORKFLOW, "--branch",
+                               ref, "--event", "workflow_dispatch", "-L", "5", "--json",
+                               "databaseId,createdAt"))  # fmt: skip
+        newer = [r for r in listed if r["createdAt"] >= since]
+        if newer:
+            return str(newer[0]["databaseId"])
+    raise RuntimeError("the run started but can't be found: name it in the state file")
+
+
+def status(repo: str, run: str) -> tuple[str, dict[str, int], list[str]]:
+    """A run's status, its jobs counted by state, and those that failed."""
+    got = json.loads(gh("run", "view", run, "-R", repo, "--json", "status,jobs"))
+    count: dict[str, int] = {}
+    failed = []
+    for j in got["jobs"]:
+        state = j["conclusion"] or j["status"]
+        count[state] = count.get(state, 0) + 1
+        if j["conclusion"] in ("failure", "cancelled"):
+            failed.append(j["name"])
+    return got["status"], count, failed
+
+
+def wait(repo: str, run: str) -> list[str]:
+    """Waits for a run to end, printing its jobs as they change; those that failed."""
+    shown_ = None
+    while True:
+        st, count, failed = status(repo, run)
+        line = ", ".join(f"{n} {k}" for k, n in sorted(count.items()))
+        if line != shown_:
+            print(f"{time.strftime('%b %d %H:%M')} run {run}: {line}", flush=True)
+            shown_ = line
+        if st == "completed":
+            return failed
+        time.sleep(POLL)
+
+
+def unrun_after(runs: list[str]) -> tuple[list[str], int]:
+    """The jobs that ran nothing, and the changes left unrun, over every run so far."""
+    jobs = downloaded(runs)
+    by_source: dict[str, list[Path]] = {}
+    for name, d in jobs.items():
+        if not json.loads((d / "job.json").read_text()).get("unreached"):
+            by_source.setdefault(source_of(name), []).append(d)
+    empty = sorted(s for s, ds in by_source.items() if ran_nothing(ds))
+    left = sum(
+        c is None
+        for s, ds in by_source.items()
+        if s not in empty
+        for keys in merged(ds).values()
+        for c in keys.values()
+    )
+    return empty, left
+
+
+def load_state(args) -> dict:
+    if STATE.exists() and not args.new:
+        return json.loads(STATE.read_text())
+    return {"repo": args.repo, "ref": args.ref, "runs": [], "left": []}
+
+
+def save_state(state: dict) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(state, indent=1) + "\n")
+
+
+def baseline(args) -> int:
+    """The whole loop: the workflow started on `--ref` of `--repo`, waited for, its runs so far
+    gathered without recording; a job that ran nothing stops it (`--jobs` runs it again by name
+    once its cause is fixed); changes left unrun start a `rest` run over every run so far, round
+    after round, until none is left; then every area is recorded. Its runs are kept in the state
+    file, so it picks up where it stopped (`--new` starts afresh). It stops too when a round
+    leaves as many unrun as the one before, or after `--rounds` rest rounds."""
+    state = load_state(args)
+    repo, ref = state["repo"], state["ref"]
+    if not repo:
+        raise Refused("name the repository: --repo owner/name, or config.repo")
+    qualified = lambda run: f"{repo}:{run}"  # noqa: E731 - as gather and the rest input take it
+    if args.jobs or not state["runs"]:
+        inputs = {"areas": " ".join(args.areas), "jobs": " ".join(args.jobs or []),
+                  "parallel": str(args.parallel)}  # fmt: skip
+        state["runs"].append(qualified(dispatch(repo, ref, inputs)))
+        save_state(state)
+        print(f"started {state['runs'][-1]}")
+    while True:
+        last = state["runs"][-1]
+        failed = wait(repo, last.rpartition(":")[2])
+        if failed:
+            print(f"failed in {last}: {' '.join(failed)} (their changes count as unrun)")
+        empty, left = unrun_after(state["runs"])
+        if empty:
+            print(f"ran nothing: {' '.join(empty)}. Find the cause in their logs, fix it, "
+                  f"then: {COMMAND} baseline --jobs {' '.join(empty)}")  # fmt: skip
+            return 1
+        if not left:
+            break
+        rounds = state["left"]
+        if rounds and left >= rounds[-1]:
+            print(f"{left} changes still unrun, as many as the round before: stopped")
+            return 1
+        if len(rounds) >= args.rounds:
+            print(f"{left} changes still unrun after {len(rounds)} rounds: stopped")
+            return 1
+        rounds.append(left)
+        inputs = {"rest": " ".join(state["runs"]), "parallel": str(args.parallel)}
+        state["runs"].append(qualified(dispatch(repo, ref, inputs)))
+        save_state(state)
+        print(f"{left} changes unrun: round {len(rounds)} started, {state['runs'][-1]}")
+    print("nothing unrun: recording")
+    return gather(argparse.Namespace(run=state["runs"], no_record=False))
+
+
+def current(modules: list[str]) -> list[str]:
+    """Each module's content in the checkout, as git names it."""
+    files = [str(PROJECT / "src" / m) for m in modules]
+    cmd = [shutil.which("git") or "git", "hash-object", "--", *files]
+    out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout  # noqa: S603
+    return out.split()
+
+
+def stale(_args) -> int:
+    """The modules changed since their record's run, and those no run has recorded: the
+    baseline's first run until an area's settling run, then the settling run."""
+    recs = records()
+    modules = sorted(project_modules())
+    here = dict(zip(modules, current(modules), strict=True))
+    changed = 0
+    # A settled run changed since was run again by the baseline, not yet settled: that's newer.
+    again = {m for r in recs if not r.get("pr") for m in r.get("first_content", {})}
+    for r in recs:
+        ran = r.get("content", {}) if r.get("pr") else r.get("first_content", {})
+        these = [m for m in ran if here.get(m) != ran[m] and not (r.get("pr") and m in again)]
+        if these:
+            when = f"settled in #{r['pr']}" if r.get("pr") else "its first run"
+            print(f"{r['name']}: changed since {when}: {' '.join(these)}")
+            changed += len(these)
+    recorded_ = {m for r in recs for m in [*r["modules"], *r.get("first_content", {})]}
+    new = [m for m in modules if m not in recorded_]
+    if new:
+        print(f"in no run: {' '.join(new)}")
+    if not changed and not new:
+        print("every module is as its run mutated it")
+    return 0
+
+
+# ---- one change by hand ------------------------------------------------------------------------
+
+
+def check(args) -> int:
+    """One change against one test file, in the last run's mutants/, the changed code ahead of
+    the installed one. The test file is copied in from the checkout first, so a test just
+    written can be tried before it is committed."""
+    mutants = MUTANTS
+    test = f"tests/{Path(args.test).name}"
+    if (PROJECT / test).exists() and PROJECT / test != mutants / test:
+        shutil.copy2(PROJECT / test, mutants / test)
+    env = {**os.environ, "PYTHONPATH": str(mutants / "src"), "MUTANT_UNDER_TEST": args.change}
+    env.pop("VIRTUAL_ENV", None)
+    python = tree_python()
+    flags = ["-q", "-p", "no:randomly", "-p", "no:xdist", "-p", "no:cacheprovider"]
+    r = subprocess.run([python, "-m", "pytest", test, *flags], cwd=mutants, env=env)  # noqa: S603
+    print("caught" if r.returncode else "not caught: every test passed with the change")
+    return 0
+
+
+# ---- the command line --------------------------------------------------------------------------
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog=COMMAND, description=__doc__.split("\n\n")[0])
+    p.add_argument("--config", default=str(CONFIG), help="the project's config (TOML)")
+    sub = p.add_subparsers(dest="what", required=True)
+    under = f"paths under {PROJECT_REL}/src"
+    r = sub.add_parser("run", help="mutate modules and run the tests that reach them")
+    r.add_argument("modules", nargs="+", help=under)
+    r.add_argument("--tests", nargs="*", help="test files to add to those importing the modules")
+    r.add_argument("--workers", type=int, default=6)
+    r.add_argument("--only", nargs="*", help="rerun only these changes (names or globs)")
+    r.add_argument("--only-file", help="and those named in this file, one a line")
+    r.add_argument("--limit", type=float, default=LIMIT_GB, help="stop past this many GB")
+    r.add_argument("--worker-limit", type=float, default=WORKER_GB,
+                   help="stop a change's worker past this many GB of its own; the change is "
+                        "killed")  # fmt: skip
+    r.add_argument("--map", help="a test map (testmap's map.json): its tests are added")
+    pf = sub.add_parser("preflight", help="collect every test file a job may use in mutants/")
+    pf.add_argument("modules", nargs="*", help="with these modules' changes made (none by default)")
+    sub.add_parser("summary", help="the last run's outcomes and survivors")
+    c = sub.add_parser("check", help="one change against one test file")
+    c.add_argument("change")
+    c.add_argument("test")
+    k = sub.add_parser("record", help="keep the last run in the records")
+    k.add_argument("name", help="the run's name, such as taxes or routes-trades")
+    k.add_argument("--first", action="store_true", help="the area's first run")
+    k.add_argument("--pr", type=int, help="the pull request the run is settled in")
+    k.add_argument("--found", nargs="*", help="issues of the bugs its survivors showed: '#412'")
+    k.add_argument("--equivalent", type=int, help="survivors left as equivalents")
+    k.add_argument("--from", dest="from_", nargs="*", help="directories `export` wrote")
+    sub.add_parser("testrun", help="the fast tests under coverage, a context per test file")
+    sub.add_parser("testmap", help="each module's reaching test files, from testrun's parts")
+    pl = sub.add_parser("plan", help="the baseline's jobs, as JSON")
+    pl.add_argument("--areas", nargs="*", default=AREA_GLOBS, help="area globs")
+    pl.add_argument("--size", type=int, default=SIZE, help="code lines per job")
+    pl.add_argument("--all", action="store_true", help="also modules whose run is current")
+    pl.add_argument("--modules", nargs="*", help="only these modules (a trial)")
+    pl.add_argument("--jobs", nargs="*", help="only these jobs, by name, run again")
+    pl.add_argument("--parallel", type=int,
+                    help="the jobs the run may run at once: a job of more changes than its "
+                         "share is split")  # fmt: skip
+    pl.add_argument("--least", type=int, default=LEAST_PER_JOB,
+                    help="the fewest changes a job is split into")  # fmt: skip
+    pl.add_argument(
+        "--rest",
+        nargs="*",
+        help="instead, the changes these runs left unrun (as gather takes them)",
+    )
+    pl.add_argument("--changed",
+                    help="instead, the changes on the lines written since this commit (a fix's "
+                         "run)")  # fmt: skip
+    pl.add_argument("--rest-dir", default=str(SCRATCH / "rest"),
+                    help="where each such job's changes are written")  # fmt: skip
+    e = sub.add_parser("export", help="the last run's outcomes, kept in a directory")
+    e.add_argument("dir")
+    e.add_argument("--name", required=True)
+    e.add_argument("--area", required=True)
+    e.add_argument("--modules", required=True)
+    g = sub.add_parser("gather", help="a CI baseline run's artifacts, recorded by area")
+    g.add_argument("run", nargs="+",
+                   help="the workflow's run ids, the earliest first (owner/repo:id for a "
+                        "fork's)")  # fmt: skip
+    g.add_argument("--no-record", action="store_true", help="survivors only")
+    b = sub.add_parser("baseline", help="the CI baseline's runs, round after round, recorded")
+    b.add_argument("--repo", default=REPO, help="where the workflow runs")
+    b.add_argument("--ref", default="main", help="the branch it runs")
+    b.add_argument("--areas", nargs="*", default=AREA_GLOBS, help="area globs")
+    b.add_argument("--jobs", nargs="*", help="run these jobs again by name, then go on")
+    b.add_argument("--parallel", type=int, default=PARALLEL, help="jobs at once")
+    b.add_argument("--rounds", type=int, default=5, help="rest rounds at most")
+    b.add_argument("--new", action="store_true", help="start afresh, not where it stopped")
+    sub.add_parser("stale", help="modules changed since their record's run")
+    return p
+
+
+COMMANDS = {"run": run, "preflight": preflight, "summary": summary, "check": check,
+            "record": record, "testrun": testrun, "testmap": testmap, "plan": plan,
+            "export": export, "gather": gather, "baseline": baseline, "stale": stale}  # fmt: skip
+
+
+def main(argv: list[str] | None = None) -> int:
+    """The config named by --config (or the one already set up), then the command."""
+    argv = sys.argv[1:] if argv is None else argv
+    first = argparse.ArgumentParser(add_help=False)
+    first.add_argument("--config")
+    known, _ = first.parse_known_args(argv)
+    try:
+        if known.config:
+            setup(known.config)
+        elif not CONFIG.is_absolute():  # nothing set up yet: the default, here
+            setup(CONFIG)
+        args = parser().parse_args(argv)
+        return COMMANDS[args.what](args)
+    except Refused as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

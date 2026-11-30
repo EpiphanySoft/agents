@@ -33,8 +33,10 @@ its area's survivors are settled.
 
 ## Runs
 
-- **Never in the checkout.** The tool rewrites the code it tests, so a run works in a copy, laid out
-    like the repository so a path a test takes from the root reads the same.
+- **Never in the checkout.** The tool rewrites the code it tests, so a run works in a tree of its
+    own: a git worktree of the commit it tests, where every path a test takes reads as in the
+    checkout. On CI the runner's checkout is that tree, a clean throwaway one. A local run tests
+    what is committed, and refuses changes not committed to what it would test.
 - **Fresh each time.** A run builds a new map of which tests reach which function. A map reused from
     an earlier run never tries the tests added since.
 - **Fast tests only.** Every test that reaches a function runs once per change to it, so slow suites
@@ -103,17 +105,19 @@ the survivors folder, and only that folder. A check for private names or secrets
 
 ## Tests a run can't use
 
-Some tests fail only in the copy: they read a module's source (the copy holds the tool's rewrite),
-ask git about a path the copy links, or start processes that inherit the tool's environment.
+Some tests fail only under the tool: they read a module's source (the tool runs its rewrite), read
+a file the run's tree lacks (one git ignores, made outside the tests), or start processes that
+inherit the tool's environment.
 
-1. A run drops a test that fails in its copy automatically, so it never stops partway.
+1. A run drops a test that fails under the tool automatically, as it collects or as it runs, so
+    it never stops partway.
 2. It proves each drop: the test runs once on the real tree. Failing there too, it is a real
     failure, and the run stops.
 3. It keeps a short traceback for each drop and suggests an entry for the project's list of tests
     unfit for a mutation run, with a guess at the kind.
 4. The agent that ran the tests resolves each suggestion; for a run on CI, the agent that commits
     its records. It either adds the test to the unfit list with its real reason, or changes the test
-    so it no longer depends on the copy (reading the source from the real tree, say). It never
+    so it no longer depends on the tool (reading the source from the real tree, say). It never
     deletes the test or weakens what it checks.
 5. Its summary of the run lists every unfit-list addition and every test change, each with its
     reason, for the user to review.
@@ -227,6 +231,65 @@ The closing pull request carries, for every area of the round:
 An area is **done** when the closing pull request merges with its settled record, the closing run
 (a full run of all its modules on the default branch) having left every survivor with a test, a
 change to the code, a mark or a listed equivalent.
+
+## Scripts
+
+`mutate.py`, in this folder, runs all of the above for a Python project tested with pytest and
+mutmut, laid out as `src/<package>/` and `tests/` beside its `pyproject.toml`. A project calls it
+with its config, from where the skill sits (a submodule, say), under the Python of the project's
+own environment (so `coverage` and the project's own code import):
+
+```sh
+python <skill>/mutate.py --config <project>/mutation.toml <command> ...
+```
+
+Its commands: `run <module>...` (with `--tests`, `--workers`, `--only`, `--only-file`, `--map`,
+`--limit`, `--worker-limit`), `preflight [<module>...]`, `summary`, `check <change> <test file>`,
+`record <name> --first | --pr N`, and the CI baseline's `testrun`, `testmap`, `plan`, `export`,
+`gather`, `baseline` and `stale`. `mutate.py --help` and the script's docstring say what each does.
+Exit status: 0 done; 1 a run stopped or a check failed; 2 a bad config or arguments, or changes
+not committed to what a run would test.
+
+**Its tree.** A local run makes a git worktree of HEAD in the scratch folder, afresh each run, each
+submodule a worktree of the checkout's own at the commit HEAD pins (no fetch), and runs the
+config's install commands in its project folder (its environment, with mutmut, from the lock).
+mutmut makes its `mutants/` there. A run refuses changes not committed to the modules it tests and
+the test files it selects; `check` alone copies its test file in from the checkout, so a test just
+written can be tried first. On CI (the config's `in_place_env`, `CI` by default, set) there is no
+worktree: the runner's checkout is the tree.
+
+**Tests a run can't use**, as the script does it: before mutmut, every test file is collected in
+`mutants/` as mutmut's stats collect them, going on past an error; and when mutmut's stats or its
+clean run fail because a test fails (they stop at the first), every test is run in `mutants/` in
+that mode, going on past a failure. Each test that failed there runs once on the checkout's tree:
+failing there too, the run stops; passing, it is dropped for the run (a file, or a test
+deselected by its id), with its error in brief and an unfit-list entry suggested with a guessed
+kind, and mutmut runs again without it. The drops are printed and kept in the run's `dropped.txt`,
+which `export` puts in a CI job's artifact. A run never changes or deletes a test.
+
+**The config** is TOML, checked against `mutation-config.schema.json` (each field's meaning is
+there), and holds only what is the project's own:
+
+- where things are: the root, the project folder, the package, the scratch folder (git ignores
+    it), the records' folder;
+- which tests a run never uses: the slow ones (a pattern on file names) and the unfit list (test
+    files or single tests by id, each with its reason), and the modules never mutated;
+- how its tree is made ready (`install`), and when a run works in place;
+- how modules map to areas: a function of the project's (`module:name`) or the package's first
+    folder, the default area, and the prefix left off records' names;
+- the CI side: the repository and workflow the baseline starts, and its jobs' shape (minutes,
+    workers, the most jobs a run takes), as the project's workflow runs them;
+- the command the project calls it by, for its help and the commands its messages suggest.
+
+**The workflow** is the project's own. It runs `testrun` in parts and uploads each part's
+`<scratch>/testmap/`; then a plan job runs `preflight`, `testmap` and `plan` (with the inputs
+`areas`, `jobs`, `parallel`, `rest` and `changed`, as `baseline` dispatches them) and uploads
+`map.json` and `<scratch>/rest/`; then a job per planned job runs `run <modules> --map ...`
+(`--only-file` for a job that runs some changes) under a time limit, and `export`, uploading the
+result as `mutation-<job name>`, which `gather` downloads.
+
+**Its tests**, `test_mutate.py` beside it, run with pytest alone, against a tiny project in a
+throwaway repository and stand-ins for mutmut, gh and the tree's install.
 
 ## Adopting this skill
 
