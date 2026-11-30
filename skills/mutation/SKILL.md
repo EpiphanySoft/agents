@@ -193,7 +193,9 @@ Mutation work is done in bulk, every area whose record isn't current at once, in
 1. **One full run.** Every module of those areas runs on CI in one go, overnight where it is long,
     with as many jobs at once as the runners allow (a fork's runner allowance may be used). Its
     `rest` rounds follow until nothing is unrun, then the runs are gathered: the round's starting
-    records, made again for those areas as in *The baseline*.
+    records, made again for those areas as in *The baseline*. They land in a pull request of
+    their own, records and survivors only, merged before any lane starts, so every lane works
+    from the same survivors on the default branch.
 2. **Settling without stops.** Agents write the tests that need no asking, in a relay (the `relay`
     skill) batch by batch; when the user asks for parallel work, several relays run side by side,
     each a lane on areas of its own. The brief carries this skill's rules. Each batch's check is the
@@ -210,7 +212,10 @@ Mutation work is done in bulk, every area whose record isn't current at once, in
     another.
 5. **One closing run.** Once all of them merge, one full run of the round's areas on the default
     branch, so every record comes from one source state. Its settled records, and any survivors it
-    still finds settled, land in one closing pull request.
+    still finds settled, land in one closing pull request. A survivor it settles with a test needs
+    nothing more. One that needs the code changed (a removal, a mark, a bug's fix) is the user's,
+    asked in a short walk thru, and changed there without running again: the record names each
+    module the pull request changes as stale, with why, and those modules join the next round.
 
 ## The round's report, and done
 
@@ -227,11 +232,13 @@ The closing pull request carries, for every area of the round:
 - the survivors the closing run left, with what was done about each;
 - a table of what is done and what is left, nothing at the end;
 - the equivalents left unmarked, each with why;
+- the modules it changed after the closing run, each stale on purpose, with why;
 - every unfit-list addition and test change its own run made.
 
 An area is **done** when the closing pull request merges with its settled record, the closing run
 (a full run of all its modules on the default branch) having left every survivor with a test, a
-change to the code, a mark or a listed equivalent.
+change to the code, a mark or a listed equivalent. A module the closing pull request changed is
+done in the next round.
 
 ## Scripts
 
