@@ -1314,6 +1314,27 @@ def test_a_dropped_tests_kind_is_guessed_from_its_error(error, ran, kind):
     assert mutate.kind_of(error, ran) == kind
 
 
+def test_an_error_in_brief_is_the_test_files_line_and_the_exception_however_pytest_ends_it():
+    """pytest ends an assertion's text with what it truncated: the exception's line is kept, and
+    each line held to a length a log reads."""
+    error = (
+        "Traceback (most recent call last):\n"
+        '  File "/x/site-packages/_pytest/runner.py", line 361, in from_call\n'
+        "    result = func()\n"
+        '  File "/t/mutants/tests/test_a.py", line 9, in test_b\n'
+        '    assert "mutmut" not in inspect.getsource(m)\n'
+        "AssertionError: assert 'mutmut' not in '" + "x" * 500 + "'\n"
+        "  \n"
+        "  ...Full output truncated (2288 lines hidden), use '-vv' to show\n"
+    )
+    lines = mutate.short(error).splitlines()
+    assert lines[0] == '    File "/t/mutants/tests/test_a.py", line 9, in test_b'
+    assert lines[1] == '    assert "mutmut" not in inspect.getsource(m)'
+    assert lines[2].startswith("    AssertionError: assert 'mutmut' not in 'xxx")
+    assert len(lines) == 3 and len(lines[2]) <= 4 + 160 and lines[2].endswith("…")
+    assert mutate.short("RuntimeError: broken everywhere") == "    RuntimeError: broken everywhere"
+
+
 # Collects only as mutmut's stats run: in its stats mode, mutants/' code ahead of the installed.
 IN_STATS_MODE = """import os
 
