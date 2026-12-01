@@ -1206,6 +1206,25 @@ def test_mutmuts_tests_run_in_one_process_and_drop_a_passing_tests_folder(proj):
     assert got["process_isolation"] == "forkserver"
 
 
+def test_configuring_again_replaces_mutmuts_settings(proj):
+    # As a run configures: once, then again after each drop; the settings of the last stand alone.
+    write(mutate.RUN_DIR / "pyproject.toml",
+          '[project]\nname = "x"\n\n[tool.mutmut]\nold = ["a",\n  "b"]\n\n'
+          '[tool.ruff]\nline-length = 99\n')  # fmt: skip
+    mutate.configure(["pkg/money.py"], ["tests/test_money.py"])
+    mutate.configure(["pkg/money.py"], ["tests/test_money.py"], ["tests/test_a.py::test_b"])
+    mutate.configure(["pkg/dev/tool.py"], ["tests/test_tool.py"], ["tests/test_a.py::test_c"])
+    text = (mutate.RUN_DIR / "pyproject.toml").read_text()
+    got = tomllib.loads(text)
+    assert set(got) == {"project", "tool"} and set(got["tool"]) == {"mutmut", "ruff"}
+    assert got["tool"]["ruff"] == {"line-length": 99}
+    mutmut = got["tool"]["mutmut"]
+    assert "old" not in mutmut and mutmut["only_mutate"] == ["src/pkg/dev/tool.py"]
+    assert mutmut["pytest_add_cli_args_test_selection"] == ["tests/test_tool.py"]
+    assert mutmut["pytest_add_cli_args"][-2:] == ["--deselect", "tests/test_a.py::test_c"]
+    assert text.count("[tool.mutmut]") == 1
+
+
 def test_a_worker_past_its_memory_is_named_and_its_change_counted_killed(tmp_path):
     workers = {11: ("m.x_f__mutmut_1", 0.8), 12: ("m.x_f__mutmut_2", 3.1),
                13: ("m.x_g__mutmut_1", 3.0)}  # fmt: skip
