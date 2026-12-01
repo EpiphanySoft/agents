@@ -407,15 +407,27 @@ def pytest_args(deselect: list[str]) -> list[str]:
     return [*PYTEST_ARGS, *(x for t in deselect for x in ("--deselect", t))]
 
 
+def without_mutmut(text: str) -> str:
+    """The pyproject.toml without its [tool.mutmut] tables: every line from such a header to the
+    next header, a line that starts with `[`; an array's `[` inside the table doesn't end it."""
+    kept, inside = [], False
+    for line in text.splitlines(keepends=True):
+        if line.startswith("["):
+            inside = re.match(r"\[\s*tool\.mutmut\s*[\].]", line) is not None
+        if not inside:
+            kept.append(line)
+    return "".join(kept).rstrip("\n") + "\n"
+
+
 def configure(modules: list[str], tests: list[str], deselect: list[str] | None = None) -> None:
     """mutmut's settings in the tree's pyproject.toml: the modules, the tests, `PYTEST_ARGS` and
-    the tests deselected."""
+    the tests deselected. They replace any written before, so a tree is configured again after
+    a drop or on a rerun."""
     only = []
     for m in modules:
         path = f"src/{m}"
         only.append(path.rstrip("/") + "/*" if (RUN_DIR / path).is_dir() else path)
-    text = (RUN_DIR / "pyproject.toml").read_text()
-    text = re.sub(r"\n\[tool\.mutmut\][^\[]*", "\n", text)
+    text = without_mutmut((RUN_DIR / "pyproject.toml").read_text())
     text += (
         "\n[tool.mutmut]\n"
         'source_paths = ["src"]\n'
