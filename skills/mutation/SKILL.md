@@ -22,7 +22,7 @@ always settles one way. The examples here use mutmut, a Python tool; its words (
 | killed | a test failed: the change is noticed | nothing |
 | timeout | far slower than the unchanged tests, usually a loop the change made endless | counts as caught |
 | survived | every test passed with the change | settled (below) |
-| no tests | no test calls the function in the tests' own process, so none of its changes ran | work for the sweep (below) |
+| no tests | no test calls the function in the tests' own process, or, where a change runs the tests of its lines, none runs the lines it changes | work for the sweep (below) |
 | not run | the job ended first (out of time, stopped), or the change's tests ran past its cap | run in a later round, a capped change alone and uncapped; a baseline has none |
 | other | ended any other way: **crashed** (the tool's process that runs the changes died while it ran, so it and the changes running beside it have no outcome), a tool error | looked into, each one; a crashed change is named in the records and not run again by its run |
 
@@ -34,6 +34,15 @@ alone, with no cap.
 **The order.** A change's tests run first those that caught another change of the same function,
 then the rest fastest first. Only the order changes, never which tests run or where they stop, so
 no outcome does; a caught change reaches its failing test sooner.
+
+**Tests by line.** Where the run has a map of the lines each test runs, a change runs only the
+tests that run the statements it changes: a test that never runs a changed line can't tell the
+change apart, so leaving it out changes no outcome. Never fewer than the lines need: a test the map
+didn't measure, or whose path varies from run to run (a property-based test's), always runs; a
+change on lines a fixture shared between tests ran, or code run as it is imported, in its
+function's signature or decorators, or in a function whose results are cached (a later test reads
+what an earlier one ran) runs every test of its function. A change no test's lines reach is "no
+tests".
 
 **Unsteady outcomes.** A change whose outcome differs between two runs of the same code (killed in
 one, survived in the other) shows a test that isn't reliable, often one that depends on timing: it
@@ -48,6 +57,10 @@ its area's survivors are settled.
     what is committed, and refuses changes not committed to what it would test.
 - **Fresh each time.** A run builds a new map of which tests reach which function. A map reused from
     an earlier run never tries the tests added since.
+- **Stats once per run.** The tool's own measure of the tests (each one's time, the functions it
+    reaches) is the same for every job of a run's commit, so a run on CI makes it once, in parts
+    side by side, and hands it to every job, which then skips the tool's clean run of the tests:
+    the stats ran the same tests on the same code and stop at the first failure.
 - **Fast tests only.** Every test that reaches a function runs once per change to it, so slow suites
     stay out; a rule is pinned by a fast test.
 - **One change by hand.** The project has a way to run one test file against one change, with the
@@ -262,9 +275,9 @@ python <skill>/mutate.py --config <project>/mutation.toml <command> ...
 ```
 
 Its commands: `run <module>...` (with `--tests`, `--workers`, `--only`, `--only-file`, `--map`,
-`--catchers`, `--limit`, `--worker-limit`), `preflight [<module>...]`, `summary`, `check <change>
-<test file>`, `record <name> --first | --pr N`, and the CI baseline's `testrun`, `testmap`, `plan`,
-`export`, `gather`, `baseline` and `stale`. `mutate.py --help` and the script's docstring say what
+`--catchers`, `--stats`, `--limit`, `--worker-limit`), `preflight [<module>...]`, `summary`,
+`check <change> <test file>`, `record <name> --first | --pr N`, and the CI baseline's `testrun`,
+`testmap`, `stats --part k/n`, `stats-merge`, `plan`, `export`, `gather`, `baseline` and `stale`. `mutate.py --help` and the script's docstring say what
 each does.
 Exit status: 0 done; 1 a run stopped or a check failed; 2 a bad config or arguments, or changes
 not committed to what a run would test.
@@ -312,13 +325,45 @@ first those that caught other changes of the function (most first), then the res
 by mutmut's own per-test times (its stats); it appends the change's first failing test to
 `mutants/catchers.jsonl` (function, change, test); and it stops a session past its cap with a
 dedicated exit code, counted not run. The cap is the config's `change_minutes` (20 by default),
-or 3 times the tests' measured time in mutmut's stats if that is longer. `export` puts
+or 3 times the tests' measured time in mutmut's stats if that is longer. With `$MUTATION_LINES`,
+a folder `run --map` lays in from the map's lines, a change with a file there,
+`<change>.json` {"keep": [test]}, first leaves out its tests that the map measured (its
+`_known.json`) and the file doesn't keep; none left, the session runs no test, pytest's 5, "no
+tests". `export` puts
 `catchers.jsonl` in a CI job's artifact; `gather` merges the jobs' into the records' folder as
 `catchers/<area>.json` (function, then change, then the test that caught it; a later job's over an
 earlier one's), whether or not it records; and `run` lays the catchers of its modules' areas, with
 any `--catchers` files, into its tree before mutmut starts. `plan --rest` gives each capped change
 a job of its own, where a run of one change by name has no cap; an outcome always stands over a
 capped one.
+
+**Stats once per run**, as the script does it: `stats --part k/n` makes one part of a run's stats,
+mutmut's own, through `plugins/mutation_launch.py`, a launcher of mutmut's run pinned to mutmut
+3.8.0's `_run`, which stops it once its stats are saved: every module mutated (so every function
+is traced) and every fast test file, the config's `ci.part_env` set to `k/n` for the project's
+tests to keep their part (as its CI splits them), or without it every n-th file; a test that fails
+in mutants/ alone is dropped as a run drops it. It keeps `part-<k>.json` and its commit, place
+and drops. `stats-merge` joins the parts (the tests of each function by union, each test's time),
+only in the fields mutmut's `load_stats` reads, none of those that would have it start its stats
+afresh in a job whose tests are a few of the stage's, and refuses a part missing or parts of two
+commits. `run --stats <folder>` lays the merged file into the fresh mutants/, where mutmut loads
+it and only lists the tests (any test it lacks gets its stats then), drops the stage's drops among
+its tests as its own, and runs mutmut through the launcher, which skips its clean run; stats of
+another commit are passed over, and mutmut makes its own. The launcher refuses (exit 2) a mutmut
+whose version or `_run` differs from what it is pinned to; a new mutmut is checked against it and
+the pin moved.
+
+**Tests by line**, as the script does it: `testrun`'s plugin (`plugins/mutation_testmap.py`)
+measures each test's setup, call and teardown in a context of its own (`<test>|call`), a fixture of
+a scope wider than a function's as `<test>|shared`, and names the Hypothesis tests in
+`varies-*.txt`. `testmap` writes, beside map.json, `lines/<module>.json` ({"tests": [id], "lines":
+{line: [index]}, "shared": [line]}, a line run outside any test or by a shared fixture among the
+shared) and `lines/_known.json` (every test measured, and those that vary). `run --map` with the
+map's lines makes its modules' changes and their diffs as mutmut does, finds each change's lines
+in its function (as `line_of` does), takes each statement whole (a compound statement's header,
+a handler's types), and writes each change's tests, those that vary added, for its session; a
+change in its function's signature or decorators, in a function whose decorator caches, on a
+shared line, or whose lines aren't found gets no file and runs every test of its function.
 
 **The config** is TOML, checked against `mutation-config.schema.json` (each field's meaning is
 there), and holds only what is the project's own:
@@ -328,6 +373,7 @@ there), and holds only what is the project's own:
 - which tests a run never uses: the slow ones (a pattern on file names) and the unfit list (test
     files or single tests by id, each with its reason), and the modules never mutated;
 - how its tree is made ready (`install`), and when a run works in place;
+- the variable its tests read to keep one part of themselves, for the stats' parts (`ci.part_env`);
 - the cap on a change's tests (`change_minutes`);
 - how modules map to areas: a function of the project's (`module:name`) or the package's first
     folder, the default area, and the prefix left off records' names;
@@ -336,14 +382,18 @@ there), and holds only what is the project's own:
 - the command the project calls it by, for its help and the commands its messages suggest.
 
 **The workflow** is the project's own. It runs `testrun` in parts and uploads each part's
-`<scratch>/testmap/`; then a plan job runs `preflight`, `testmap` and `plan` (with the inputs
-`areas`, `jobs`, `parallel`, `rest` and `changed`, as `baseline` dispatches them) and uploads
-`map.json` and `<scratch>/rest/`; then a job per planned job runs `run <modules> --map ...`
-(`--only-file` for a job that runs some changes) under a time limit, and `export`, uploading the
-result as `mutation-<job name>`, which `gather` downloads.
+`<scratch>/testmap/`, and beside them `stats --part k/n` in parts, uploading each part's file;
+then a plan job runs `preflight`, `testmap`, `stats-merge` and `plan` (with the inputs `areas`,
+`jobs`, `parallel`, `rest` and `changed`, as `baseline` dispatches them) and uploads `map.json`
+with the map's `lines/`, the merged stats and `<scratch>/rest/`; then a job per planned job runs
+`run <modules> --map ... --stats ...` (`--only-file` for a job that runs some changes) under a
+time limit, and `export`, uploading the result as `mutation-<job name>`, which `gather`
+downloads.
 
 **Its tests**, `test_mutate.py` beside it, run with pytest alone, against a tiny project in a
-throwaway repository and stand-ins for mutmut, gh and the tree's install.
+throwaway repository and stand-ins for mutmut, gh and the tree's install; where mutmut itself is
+installed at the launcher's pinned version, one runs it, with and without the launcher, on a
+small project and compares every change's outcome.
 
 ## Adopting this skill
 

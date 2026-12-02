@@ -1055,6 +1055,9 @@ if sys.argv[1:2] and sys.argv[1].endswith("mutation_diffs.py"):
     sys.stdout.write("\n" + json.dumps({{n: diffs.get(n, "") for n in asked["names"]}}))
 elif sys.argv[1:3] == ["-m", "pytest"] and os.environ.get("FAKE_EXIT"):
     sys.exit(int(os.environ["FAKE_EXIT"]))
+elif sys.argv[1:2] and sys.argv[1].endswith("mutation_launch.py"):  # mutmut's run, changed
+    os.environ["FAKE_LAUNCH"] = sys.argv[2]
+    os.execv(os.environ["FAKE_MUTMUT"], [os.environ["FAKE_MUTMUT"], "run", *sys.argv[3:]])
 else:
     os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])
 """
@@ -1062,11 +1065,18 @@ else:
 # mutmut: its stats and clean run, real pytest sessions in mutants/ stopped at the first failure
 # (mutmut's `-x`), as mutmut runs them; then one change's worker, named as the watcher finds it,
 # which waits to be stopped; then its outcome (the code it ended with) written as mutmut writes
-# it, and a survivor.
+# it, and a survivor. Through the launcher (FAKE_LAUNCH): "stats", its stats session alone, then
+# its stats file; "run" on stats laid in, neither session (its stats loaded, its clean run
+# skipped).
 FAKE_MUTMUT = rf"""
 import json, os, shutil, subprocess, sys, tomllib
 from pathlib import Path
 open(os.environ["FAKE_LOG"], "a").write("mutmut " + " ".join(sys.argv[1:]) + "\n")
+launch = os.environ.get("FAKE_LAUNCH", "")
+laid = Path("mutants/mutmut-stats.json").exists()
+if launch:
+    open(os.environ["FAKE_LOG"], "a").write(
+        f"launched {{launch}} laid={{laid}} part={{os.environ.get('FAKE_PART', '')}}\n")
 name = "pkg.money.x_total__mutmut_1"
 if os.environ.get("FAKE_HOLD"):  # held until the run is stopped
     import signal
@@ -1077,8 +1087,10 @@ if Path("tests").is_dir():
         shutil.copytree(part, f"mutants/{{part}}", dirs_exist_ok=True)
     shutil.copy2("pyproject.toml", "mutants/pyproject.toml")
     path = os.pathsep.join([str(Path("mutants/src").resolve()), os.environ.get("PYTHONPATH", "")])
-    for mode, said in (("stats", "failed to collect stats. runner returned 1"),
-                       ("", "Failed to run clean test")):
+    sessions = (("stats", "failed to collect stats. runner returned 1"),
+                ("", "Failed to run clean test"))
+    sessions = sessions[:1] if launch == "stats" else () if launch == "run" and laid else sessions
+    for mode, said in sessions:
         env = {{**os.environ, "MUTANT_UNDER_TEST": mode, "PYTHONPATH": path}}
         cmd = [{sys.executable!r}, "-m", "pytest", "--rootdir=.", "--tb=native", "-x", "-q",
                "-p", "no:randomly", *settings["pytest_add_cli_args_test_selection"],
@@ -1087,6 +1099,13 @@ if Path("tests").is_dir():
         if r.returncode:
             print(r.stdout + r.stderr + said)
             sys.exit(1)
+if launch == "stats":
+    Path("mutants/mutmut-stats.json").write_text(json.dumps({{
+        "tests_by_mangled_function_name": {{
+            "pkg.money.x_total": ["tests/test_money.py::test_total"]}},
+        "duration_by_test": {{"tests/test_money.py::test_total": 0.5}}, "stats_time": 1.0,
+        "function_hashes": {{}}, "config_fingerprint": {{"test_selection": "x"}}}}))
+    sys.exit(0)
 held = "import signal; signal.pause()"
 named = f'exec -a "mutmut: {{name}}" "$0" -c "{{held}}"'
 worker = subprocess.run(["bash", "-c", named, sys.executable])
@@ -2020,3 +2039,465 @@ def test_catchers_go_from_a_jobs_artifact_to_the_areas_record_and_into_the_next_
     mutate.lay_in_catchers(["pkg/money.py"], [str(more)])
     assert json.loads((mutate.WORK / "catchers.json").read_text()) == {
         f: [t + "b", t + "c", t + "a", t + "z"], g: [t + "a"]}  # fmt: skip
+
+
+# ---- stats once per run ------------------------------------------------------------------------
+
+
+def _more_tests(proj):
+    for name in ("test_b.py", "test_c.py"):
+        write(proj / "app" / "tests" / name, "def test_here():\n    pass\n")
+    commit(proj, "more tests")
+
+
+def test_a_stats_part_is_mutmuts_stats_alone_over_every_module_kept_with_its_commit(
+    proj, stand_ins, capsys
+):
+    """`stats --part k/n`: every module mutated (so every function is traced) and every n-th
+    test file from the k-th, through the launcher's stats mode; the file kept as part-<k>.json
+    beside its commit, its place in the split and its drops."""
+    _more_tests(proj)
+    out = proj / "parts"
+    assert mutate.main(["stats", "--part", "2/3", "--out", str(out), "--worker-limit", "-1"]) == 0
+    settings = tomllib.loads((mutate.RUN_DIR / "pyproject.toml").read_text())["tool"]["mutmut"]
+    assert settings["only_mutate"] == ["src/pkg/ledger/post.py", "src/pkg/money.py"]
+    assert settings["pytest_add_cli_args_test_selection"] == ["tests/test_c.py"]
+    assert "launched stats laid=False part=" in stand_ins.read_text()
+    made = json.loads((out / "part-2.json").read_text())
+    assert made["duration_by_test"] == {"tests/test_money.py::test_total": 0.5}
+    meta = json.loads((out / "part-2.meta.json").read_text())
+    head = git(proj, "rev-parse", "HEAD").stdout.strip()
+    assert meta == {"commit": head, "part": 2, "parts": 3, "uncollected": {}, "failing": {}}
+    assert mutate.main(["stats", "--part", "4/3", "--out", str(out)]) == 2
+    assert "--part 4/3: k/n" in capsys.readouterr().err
+
+
+def test_a_stats_part_splits_by_the_projects_own_parts_when_the_config_names_them(
+    proj, stand_ins
+):
+    """With `ci.part_env`, a part runs every fast test file, the variable set to `k/n`: the
+    project's tests keep their own part (split by measured time, say)."""
+    _more_tests(proj)
+    write(proj / "mutation.toml", CONFIG + '\n[ci]\npart_env = "FAKE_PART"\n')
+    mutate.setup(proj / "mutation.toml")
+    assert mutate.main(["stats", "--part", "2/3", "--out", str(proj / "parts"),
+                        "--worker-limit", "-1"]) == 0  # fmt: skip
+    settings = tomllib.loads((mutate.RUN_DIR / "pyproject.toml").read_text())["tool"]["mutmut"]
+    assert settings["pytest_add_cli_args_test_selection"] == [
+        "tests/test_b.py", "tests/test_c.py", "tests/test_money.py"]  # fmt: skip
+    assert "launched stats laid=False part=2/3" in stand_ins.read_text()
+
+
+def _part(folder, k, n, commit, reach, took, **drops):
+    write(folder / f"part-{k}.json", json.dumps({
+        "tests_by_mangled_function_name": reach, "duration_by_test": took, "stats_time": 2.0,
+        "function_hashes": {"pkg.money.x_total": "abc"}, "config_fingerprint": {"x": "y"},
+        "function_dependencies": {}, "watched_file_hashes": {}, "git_commit": commit}))  # fmt: skip
+    meta = {"commit": commit, "part": k, "parts": n, "uncollected": {}, "failing": {}, **drops}
+    write(folder / f"part-{k}.meta.json", json.dumps(meta))
+
+
+def test_the_stats_parts_merge_by_union_into_what_mutmut_loads_and_a_gap_is_refused(
+    tmp_path, capsys
+):
+    """The parts' tests of each function join, each test's time kept; only the fields mutmut's
+    `load_stats` reads, none that would have it start afresh in a job (its config's
+    fingerprint, its hashes, its commit). A part missing, or parts of two commits, refuse."""
+    parts, out = tmp_path / "parts", tmp_path / "stats"
+    a, b = "tests/test_a.py::test_", "tests/test_b.py::test_"
+    _part(parts, 1, 2, "c1", {"pkg.m.x_f": [a + "1"], "pkg.m.x_g": [a + "1"]}, {a + "1": 1.0},
+          failing={a + "2": "boom"})  # fmt: skip
+    args = argparse.Namespace(dir=str(parts), out=str(out))
+    assert mutate.stats_merge(args) == 1
+    assert "stats part(s) 2 of 2 missing" in capsys.readouterr().err
+    _part(parts, 2, 2, "c1", {"pkg.m.x_f": [b + "1"]}, {b + "1": 3.0},
+          uncollected={"tests/test_c.py": "no"})  # fmt: skip
+    assert mutate.stats_merge(args) == 0
+    made = json.loads((out / mutate.STATS_FILE).read_text())
+    assert made == {
+        "tests_by_mangled_function_name": {"pkg.m.x_f": [a + "1", b + "1"], "pkg.m.x_g": [a + "1"]},
+        "duration_by_test": {a + "1": 1.0, b + "1": 3.0},
+        "stats_time": 4.0,
+    }
+    assert json.loads((out / "stats.json").read_text()) == {
+        "commit": "c1", "parts": 2, "uncollected": {"tests/test_c.py": "no"},
+        "failing": {a + "2": "boom"}}  # fmt: skip
+    _part(parts, 2, 2, "c2", {}, {})
+    assert mutate.stats_merge(args) == 1
+    assert "of 2 commits" in capsys.readouterr().err
+
+
+def test_a_run_on_a_stats_stage_of_its_commit_lays_them_in_skips_the_clean_run_and_keeps_drops(
+    proj, stand_ins, tmp_path, capsys
+):
+    """`run --stats`: the merged stats laid into the fresh mutants/ where mutmut loads them, its
+    run through the launcher, which skips its clean run; the stage's drops among the run's tests
+    dropped here too, and named in its drops. Stats of another commit are passed over."""
+    head = git(proj, "rev-parse", "HEAD").stdout.strip()
+    parts, stats = tmp_path / "parts", tmp_path / "stats"
+    gone = "tests/test_money.py::test_gone"
+    _part(parts, 1, 1, head, {"pkg.money.x_total": ["tests/test_money.py::test_total"]},
+          {"tests/test_money.py::test_total": 0.5},
+          failing={gone: "Traceback\nAssertionError: boom", "tests/test_x.py::test_y": "no"},
+          uncollected={"tests/test_z.py": "ImportError: z"})  # fmt: skip
+    assert mutate.stats_merge(argparse.Namespace(dir=str(parts), out=str(stats))) == 0
+    got = mutate.main(["run", "pkg/money.py", "--worker-limit", "-1", "--stats", str(stats)])
+    out = capsys.readouterr().out
+    assert got == 0, out
+    assert "mutmut loads them and skips its clean run" in out
+    assert "launched run laid=True" in stand_ins.read_text()
+    settings = tomllib.loads((mutate.RUN_DIR / "pyproject.toml").read_text())["tool"]["mutmut"]
+    assert settings["pytest_add_cli_args"][-2:] == ["--deselect", gone]
+    assert "tests/test_x.py::test_y" not in settings["pytest_add_cli_args"], "not the run's"
+    dropped = mutate.DROPPED.read_text()
+    assert f"dropped {gone}: it fails in mutants/ and passes on the tree" in dropped
+    assert "test_z" not in dropped
+    assert mutate.drops_in(mutate.DROPPED, "j", "1")[0]["test"] == gone, "as gather reads it"
+    # Another commit's stats: mutmut makes its own, with its clean run.
+    write(proj / "README.md", "on\n")
+    commit(proj)
+    stand_ins.write_text("")
+    assert mutate.main(["run", "pkg/money.py", "--worker-limit", "-1", "--stats", str(stats)]) == 0
+    assert "not this commit: mutmut makes its own" in capsys.readouterr().out
+    assert "launched" not in stand_ins.read_text() and mutmut_runs(stand_ins)
+
+
+def test_a_mutmut_command_goes_through_the_launcher_for_a_stats_part_or_stats_laid_in():
+    whole = argparse.Namespace(only=None, only_file=None, workers=4)
+    assert mutate.mutmut_command(whole)[:2] == [str(mutate.RUN_DIR / ".venv" / "bin" / "mutmut"),
+                                                "run"]  # fmt: skip
+    for launch in ("stats", "run"):
+        some = argparse.Namespace(only=["x.y__mutmut_1"], only_file=None, workers=4, launch=launch)
+        assert mutate.mutmut_command(some) == [mutate.tree_python(), str(mutate.LAUNCH), launch,
+                                               "--max-children", "4", "x.y__mutmut_1"]  # fmt: skip
+
+
+def _launcher():
+    sys.path.insert(0, str(mutate.PLUGINS))
+    try:
+        import mutation_launch
+    finally:
+        sys.path.remove(str(mutate.PLUGINS))
+    return mutation_launch
+
+
+def test_the_launcher_patches_only_the_mutmut_it_is_pinned_to(monkeypatch):
+    """The launcher's two changes stand on mutmut's `_run` calling its stats, its listing of the
+    changes and its clean run, in that order, in the version pinned: any other refuses."""
+    launch = _launcher()
+
+    def _run():  # as mutmut 3.8.0's, in brief
+        collect_or_load_stats(runner)  # noqa: F821
+        collect_source_file_mutation_data(mutant_names=())  # noqa: F821
+        runner.run_clean_tests(tests=[])  # noqa: F821
+
+    main = argparse.Namespace(_run=_run)
+    monkeypatch.setattr(launch.importlib.metadata, "version", lambda _name: launch.PINNED)
+    assert launch.as_pinned(main) is None
+    monkeypatch.setattr(launch.importlib.metadata, "version", lambda _name: "3.9.0")
+    assert "mutmut 3.9.0 is installed" in launch.as_pinned(main)
+    monkeypatch.setattr(launch.importlib.metadata, "version", lambda _name: launch.PINNED)
+
+    def _moved():
+        runner.run_clean_tests(tests=[])  # noqa: F821
+        collect_or_load_stats(runner)  # noqa: F821
+        collect_source_file_mutation_data(mutant_names=())  # noqa: F821
+
+    assert "no longer calls" in launch.as_pinned(argparse.Namespace(_run=_moved))
+    launch.stats_only(main)
+    with pytest.raises(launch.StatsMade):
+        main.collect_source_file_mutation_data(mutant_names=())
+    assert launch.main(["browse"]) == launch.REFUSED
+
+
+REAL_MUTMUT = """\
+def total(xs, start=0):
+    out = start
+    for x in xs:
+        if x > 10:
+            out += x * 2
+        else:
+            out += x
+    return out
+
+
+def label(n):
+    if n < 0:
+        return "negative"
+    return "zero" if n == 0 else "positive"
+"""
+
+REAL_TESTS = """\
+from pkg.calc import label, total
+
+
+def test_small():
+    assert total([1, 2]) == 3
+
+
+def test_big():
+    assert total([11]) == 22
+
+
+def test_negative():
+    assert label(-1) == "negative"
+
+
+def test_zero():
+    assert label(0) == "zero"
+"""
+
+
+def test_with_the_real_mutmut_the_launchers_stats_and_a_run_on_them_match_mutmuts_own(tmp_path):
+    """mutmut itself (skipped where it isn't installed): the launcher's stats part makes the
+    stats file and runs no change; a run on it, its clean run skipped, gives every change the
+    outcome mutmut's own run gives it. Fails when a mutmut changes what the launcher stands on."""
+    pytest.importorskip("mutmut")
+    from importlib.metadata import version
+
+    launch = _launcher()
+    if version("mutmut") != launch.PINNED:
+        pytest.skip(f"mutmut {version('mutmut')}, not the pinned {launch.PINNED}")
+
+    def project(where):
+        write(where / "pyproject.toml", '[project]\nname = "pkg"\nversion = "0"\n\n'
+              '[tool.mutmut]\nsource_paths = ["src"]\nprocess_isolation = "forkserver"\n'
+              'also_copy = ["tests"]\n')  # fmt: skip
+        write(where / "src" / "pkg" / "__init__.py", "")
+        write(where / "src" / "pkg" / "calc.py", REAL_MUTMUT)
+        write(where / "tests" / "test_calc.py", REAL_TESTS)
+        return where
+
+    def outcomes(where):
+        return {k: v for m in (where / "mutants").rglob("*.meta")
+                for k, v in json.loads(m.read_text())["exit_code_by_key"].items()}  # fmt: skip
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("MUTANT", "PYTEST"))}
+    env["PYTHONPATH"] = str(mutate.PLUGINS)
+
+    def mutmut(where, *argv):
+        cmd = [sys.executable, "-c", "import sys; from mutmut.__main__ import cli; cli()", *argv]
+        if argv[0] in ("stats", "run-on"):
+            cmd = [sys.executable, str(mutate.LAUNCH), argv[0].removesuffix("-on"), *argv[1:]]
+        r = subprocess.run(cmd, cwd=where, env=env, capture_output=True, text=True, timeout=300)  # noqa: S603
+        assert r.returncode == 0, r.stdout + r.stderr
+        return r.stdout + r.stderr
+
+    own = project(tmp_path / "own")
+    mutmut(own, "run", "--max-children", "2")
+    staged = project(tmp_path / "staged")
+    said = mutmut(staged, "stats", "--max-children", "2")
+    assert "stats made" in said
+    assert set(outcomes(staged).values()) == {None}, "no change run"
+    made = json.loads((staged / "mutants" / "mutmut-stats.json").read_text())
+    assert sorted(made["tests_by_mangled_function_name"]["pkg.calc.x_label"]) == [
+        "tests/test_calc.py::test_negative", "tests/test_calc.py::test_zero"]  # fmt: skip
+    laid = project(tmp_path / "laid")
+    merged = mutate.merged_stats([staged / "mutants" / "mutmut-stats.json"])
+    write(laid / "mutants" / "mutmut-stats.json", json.dumps(merged))
+    said = mutmut(laid, "run-on", "--max-children", "2")
+    assert "clean run skipped" in said and "Running stats" not in said
+    assert outcomes(laid) == outcomes(own) and None not in outcomes(own).values()
+
+
+# ---- a change's tests, by its lines -----------------------------------------------------------
+
+LINED = """\
+import functools
+
+
+def total(xs, start=0):
+    out = start
+    for x in xs:
+        if (x >
+                10):
+            out += x * 2
+        else:
+            out += x
+    return out
+
+
+@functools.cache
+def square(n):
+    return n * n
+
+
+class Span:
+    @property
+    def size(self):
+        try:
+            return len(
+                self.parts,
+            )
+        except (TypeError,
+                AttributeError):
+            return 0
+        finally:
+            pass
+"""
+
+
+def test_a_changes_lines_are_its_statements_whole_and_its_signature_or_a_cache_keep_every_test():
+    """A change's lines: each statement it changes, whole (a call over three lines, an `if`'s
+    test over two, a handler's types); None, every test of its function, for a change in the
+    signature or decorators (run at import), in a cached function, or not found there."""
+    span = mutate.changed_span
+    assert span(LINED, "total", ["-    out = start", "+    out = None"]) == {5}
+    head = [" for x in xs:", "-    if (x >", "+    if (x >=", "             10):"]
+    assert span(LINED, "total", head) == {7, 8}
+    assert span(LINED, "total", ["-            10):", "+            11):"]) == {7, 8}
+    assert span(LINED, "total", ["-        out += x * 2", "+        out = x * 2"]) == {9}
+    assert span(LINED, "total", ["-def total(xs, start=0):", "+def total(xs, start=1):"]) is None
+    assert span(LINED, "square", ["-    return n * n", "+    return n / n"]) is None, "cached"
+    assert span(LINED, "Span.size", ["-            self.parts,", "+            None,"]) == {
+        24, 25, 26}  # fmt: skip
+    assert span(LINED, "Span.size", ["-            AttributeError):", "+            None):"]) == {
+        27, 28}  # fmt: skip
+    assert span(LINED, "Span.size", ["-            return 0", "+            return 1"]) == {29}
+    assert span(LINED, "Span.size", ["-    def size(self):", "+    def size(this):"]) is None
+    assert span(LINED, "total", ["-    nowhere", "+    here"]) is None
+    assert mutate.statement_span(mutate.function_node(LINED, "total").body, 10) == (7, 11), (
+        "an else: line, in no part: the whole statement")  # fmt: skip
+
+
+def test_the_maps_lines_name_the_tests_that_ran_each_and_set_apart_shared_and_import_lines():
+    """A module's lines from its contexts: a test's setup, call or teardown runs a line; a
+    shared fixture's (`|shared`), or the import's (no context), is set apart; a test file's
+    context alone (an older map's) gives its file and no lines."""
+    a, b = "tests/test_a.py::test_one", "tests/test_b.py::test_two[x|y]"
+    files, lines = mutate.module_map({
+        1: [""], 3: [f"{a}|setup", f"{b}|call"], 4: [f"{b}|teardown"], 5: [f"{a}|shared"],
+        6: [f"{a}|call", f"{b}|call"]})  # fmt: skip
+    assert files == ["tests/test_a.py", "tests/test_b.py"]
+    assert lines == {"tests": [a, b], "lines": {"3": [0, 1], "4": [1], "6": [0, 1]},
+                     "shared": [1, 5]}  # fmt: skip
+    files, lines = mutate.module_map({1: ["tests/test_a.py", ""], 2: ["tests/test_b.py"]})
+    assert files == ["tests/test_a.py", "tests/test_b.py"] and lines is None
+    mapped = {**lines_of({"tests": [a, b], "lines": {"5": [0], "9": [1]}, "shared": [7]})}
+    assert mutate.tests_by_lines(LINED, "total", ["-    out = start", "+    out = 1"], mapped) == {
+        a}  # fmt: skip
+    assert mutate.tests_by_lines(LINED, "total", ["-        out += x * 2", "+        out = 0"],
+                                 mapped) == {b}  # fmt: skip
+    assert mutate.tests_by_lines(LINED, "total", ["-    return out", "+    return None"],
+                                 mapped) == set(), "no test runs it"  # fmt: skip
+    shared = {**mapped, "shared": {9}}
+    assert mutate.tests_by_lines(LINED, "total", ["-        out += x * 2", "+        out = 0"],
+                                 shared) is None, "a shared fixture's line"  # fmt: skip
+
+
+def lines_of(got):
+    return {**got, "shared": set(got["shared"])}
+
+
+def test_the_map_keeps_each_modules_lines_every_test_it_measured_and_those_whose_path_varies():
+    coverage = pytest.importorskip("coverage")
+    module = str(mutate.PROJECT / "src" / "pkg" / "money.py")
+    mutate.TESTMAP.mkdir(parents=True)
+    a, b = "tests/test_money.py::test_a", "tests/test_ledger.py::test_b"
+    for part, ctx in enumerate([f"{a}|call", f"{b}|setup"]):
+        data = coverage.CoverageData(basename=str(mutate.TESTMAP / ".coverage"), suffix=f"p{part}")
+        data.set_context(ctx)
+        data.add_lines({module: [2, part + 3]})
+        data.write()
+    write(mutate.TESTMAP / "varies-1.txt", f"{a}\n")
+    write(mutate.TESTMAP / "varies-2.txt", "")
+    assert mutate.testmap(None) == 0
+    assert json.loads((mutate.TESTMAP / "map.json").read_text()) == {
+        "pkg/money.py": ["tests/test_ledger.py", "tests/test_money.py"]}  # fmt: skip
+    got = json.loads((mutate.TESTMAP / "lines" / "pkg" / "money.py.json").read_text())
+    tests = got["tests"]
+    assert {x: sorted(tests[i] for i in ix) for x, ix in got["lines"].items()} == {
+        "2": sorted([a, b]), "3": [a], "4": [b]}  # fmt: skip
+    assert json.loads((mutate.TESTMAP / "lines" / "_known.json").read_text()) == {
+        "known": sorted([a, b]), "varies": [a]}  # fmt: skip
+
+
+def test_the_test_maps_plugin_measures_each_test_and_a_shared_fixture_apart(tmp_path):
+    """The plugin under coverage: a test's setup, call and teardown each a context of its own;
+    a session fixture's setup as shared, the test it was made for named; Hypothesis's tests
+    named as varying."""
+    coverage = pytest.importorskip("coverage")
+    pytest.importorskip("hypothesis")
+    d = tmp_path / "p"
+    write(d / "src" / "lib.py", "def made():\n    return 1\n\n\ndef used(n):\n    return n + 1\n")
+    write(d / "tests" / "conftest.py", "import pytest\nfrom lib import made\n\n\n"
+          "@pytest.fixture(scope='session')\ndef thing():\n    return made()\n")  # fmt: skip
+    write(d / "tests" / "test_t.py", "from hypothesis import given, strategies as st\n"
+          "from lib import used\n\n\ndef test_one(thing):\n    assert used(thing) == 2\n\n\n"
+          "@given(st.integers())\ndef test_any(n):\n    assert used(n) == n + 1\n")  # fmt: skip
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(mutate.PLUGINS), str(d / "src")]),
+           "COVERAGE_FILE": str(d / ".coverage"), "MUTATION_VARIES": str(d / "varies.txt"),
+           "COVERAGE_CORE": "ctrace"}  # as testrun runs it: a line in every context it ran in
+    cmd = [sys.executable, "-m", "coverage", "run", "--source", str(d / "src"), "-m", "pytest",
+           "-q", "-p", "no:randomly", "-p", "no:cacheprovider", "-p", "mutation_testmap", "tests"]
+    r = subprocess.run(cmd, cwd=d, env=env, capture_output=True, text=True, timeout=120)  # noqa: S603
+    assert r.returncode == 0, r.stdout + r.stderr
+    data = coverage.CoverageData(basename=str(d / ".coverage"))
+    data.read()
+    by_line = data.contexts_by_lineno(str(d / "src" / "lib.py"))
+    one, any_ = "tests/test_t.py::test_one", "tests/test_t.py::test_any"
+    assert set(by_line[2]) == {f"{one}|shared"}
+    assert set(by_line[6]) == {f"{one}|call", f"{any_}|call"}
+    assert (d / "varies.txt").read_text() == f"{any_}\n"
+
+
+def test_a_changes_session_keeps_only_the_tests_of_its_lines_and_any_the_map_never_measured(
+    tmp_path,
+):
+    tests = "".join(f"def test_{x}():\n    pass\n\n\n" for x in "abcd")
+    lines = tmp_path / "lines"
+    write(lines / "_known.json", json.dumps({"known": [T + x for x in "abc"], "varies": []}))
+    write(lines / f"{CHANGE}.json", json.dumps({"keep": [T + "b"]}))
+    write(lines / "pkg.money.x_total__mutmut_3.json", json.dumps({"keep": []}))
+
+    def ran(change, folder=lines):
+        r = _session(tmp_path, tests, change, "-rA", MUTATION_LINES=str(folder))
+        return r.returncode, sorted(x.split("::")[1] for x in r.stdout.splitlines()
+                                    if x.startswith("PASSED "))  # fmt: skip
+
+    assert ran(CHANGE) == (0, ["test_b", "test_d"]), "d: not measured, kept"
+    assert ran("pkg.money.x_total__mutmut_9") == (0, ["test_a", "test_b", "test_c", "test_d"])
+    write(lines / "_known.json", json.dumps({"known": [T + x for x in "abcd"], "varies": []}))
+    assert ran("pkg.money.x_total__mutmut_3") == (5, []), "none left: no tests"
+    write(lines / "_known.json", "not json")
+    assert ran("pkg.money.x_total__mutmut_3")[1] == ["test_a", "test_b", "test_c", "test_d"]
+    assert ran("stats")[1] == ["test_a", "test_b", "test_c", "test_d"], "not a change's session"
+
+
+def test_a_run_given_a_map_with_lines_writes_each_changes_tests_where_its_session_reads_them(
+    proj, stand_ins, monkeypatch, capsys
+):
+    """Each change of the run's modules (of those it chose) gets the tests that ran its lines,
+    with those whose path varies; a change whose lines can't decide gets no file (every test of
+    its function); its sessions read the folder."""
+    write(proj / "app" / "src" / "pkg" / "money.py", LINED)
+    commit(proj)
+    names = {f"pkg.money.x_total__mutmut_{i}": d for i, d in enumerate([
+        ["-    out = start", "+    out = None"], ["-        out += x * 2", "+        out = 0"],
+        ["-def total(xs, start=0):", "+def total(xs, start=1):"]], 1)}  # fmt: skip
+    diffs = {n: "--- a\n+++ b\n@@ -1 +1 @@\n" + "\n".join(d) for n, d in names.items()}
+    monkeypatch.setenv("FAKE_CHANGES", json.dumps({"src/pkg/money.py": list(names)}))
+    monkeypatch.setenv("FAKE_DIFFS", json.dumps(diffs))
+    a, v = "tests/test_money.py::test_a", "tests/test_money.py::test_v"
+    folder = proj / "map" / "lines"
+    write(proj / "map" / "map.json", json.dumps({"pkg/money.py": ["tests/test_money.py"]}))
+    write(folder / "_known.json", json.dumps({"known": [a, v], "varies": [v]}))
+    write(folder / "pkg" / "money.py.json", json.dumps({"tests": [a], "lines": {"5": [0]},
+                                                         "shared": []}))  # fmt: skip
+    mutate.make_tree()
+    args = argparse.Namespace(map=str(proj / "map" / "map.json"), modules=["pkg/money.py"],
+                              only=None, only_file=None)  # fmt: skip
+    mutate.lay_in_lines(args, ["tests/test_money.py"], [])
+    assert args.lines == mutate.WORK / "lines"
+    kept = {p.stem: json.loads(p.read_text()) for p in args.lines.glob("pkg.*.json")}
+    assert kept == {"pkg.money.x_total__mutmut_1": {"keep": [a, v]},
+                    "pkg.money.x_total__mutmut_2": {"keep": [v]}}  # fmt: skip
+    assert "tests by line: 1 every test of its function, 1 no test runs its lines, 1 the tests " \
+           "of its lines" in capsys.readouterr().out  # fmt: skip
+    assert mutate.change_env(args)["MUTATION_LINES"] == str(args.lines)
+    args.only = ["pkg.money.x_total__mutmut_2"]
+    mutate.lay_in_lines(args, ["tests/test_money.py"], [])
+    assert [p.stem for p in args.lines.glob("pkg.*.json")] == ["pkg.money.x_total__mutmut_2"]
+    args.map = None
+    mutate.lay_in_lines(args, ["tests/test_money.py"], [])
+    assert args.lines is None and not (mutate.WORK / "lines").exists()

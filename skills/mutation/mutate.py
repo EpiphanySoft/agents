@@ -4,12 +4,13 @@ config (mutation-config.schema.json beside this script; SKILL.md, *Scripts*):
 
     mutate.py [--config mutation.toml] run <module>... [--tests FILE...] [--workers N]
                                            [--only NAME...] [--only-file FILE] [--map MAP]
-                                           [--catchers FILE...]
+                                           [--catchers FILE...] [--stats DIR]
     mutate.py preflight [<module>...]
     mutate.py summary
     mutate.py check <change> <test file>
     mutate.py record <name> --first | --pr N [--found '#n'...] [--equivalent N] [--from DIR...]
     mutate.py testrun | testmap | plan [--rest <run>...] | export <dir> | gather <run>...
+    mutate.py stats --part k/n --out DIR | stats-merge DIR --out DIR
     mutate.py baseline [--repo R] [--ref REF] [--jobs NAME...] | stale
 
 `run` tests HEAD: mutmut changes the code it tests, so it works in a tree of its own, a git
@@ -37,9 +38,13 @@ catchers of its modules' areas in the records, and any `--catchers` names), then
 fastest first by mutmut's stats: only the order, never the tests or mutmut's `-x`, so no outcome
 changes. It records its own first failing test for later runs, and a session still running past
 the config's `change_minutes` (or 3 times its tests' measured time if longer) is stopped with
-`CAPPED`, counted not run; a run of one change by name has no cap. At the end, and with
-`summary`, it prints the outcomes by file, the survivors by function and the crashed changes,
-and writes each survivor's change to survivors.txt.
+`CAPPED`, counted not run; a run of one change by name has no cap. With a map that has its
+lines (`--map`, from `testmap`), each change's session runs only the tests that run the lines it
+changes, any the map didn't measure and those whose path varies; with `--stats`, a stats stage's
+stats of this commit are laid into mutants/ for mutmut to load, and its clean run is skipped
+(plugins/mutation_launch.py). At the end, and with `summary`, it prints the outcomes by file, the
+survivors by function and the crashed changes, and writes each survivor's change to
+survivors.txt.
 
 `preflight` makes the tree as a run does and collects every test file a job may use in its
 mutants/, as mutmut's stats collect them (with the modules named, their changes made first),
@@ -54,9 +59,11 @@ area, with its pull request, the bugs it found, the equivalents left and each mo
 a module changed since shows its run as stale. `--from` reads runs `export` kept instead.
 
 The CI baseline runs every module on a workflow's runners side by side. `testrun` runs the tests
-under coverage, each test's file its context; `testmap` combines the parts into
-<scratch>/testmap/map.json, each module's reaching test files, which `run --map` adds to those
-importing it. `plan` packs each area's modules into jobs of about `--size` code lines, leaving out
+under coverage, each test's setup, call and teardown a context of its own; `testmap` combines the
+parts into <scratch>/testmap/map.json, each module's reaching test files, which `run --map` adds
+to those importing it, and lines/, the tests that ran each line. `stats --part k/n` makes one part
+of the run's mutmut stats, every module mutated; `stats-merge` joins the parts for `run
+--stats`. `plan` packs each area's modules into jobs of about `--size` code lines, leaving out
 those whose settled run is current; with `--parallel N` it makes their changes as mutmut does (no
 test run) and splits a job of more than its share into jobs that each run some (`loans-1.r0-1`);
 with `--rest <run>...`, instead, jobs for the changes those runs left unrun, split by mutmut's
