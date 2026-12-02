@@ -23,13 +23,25 @@ always settles one way. The examples here use mutmut, a Python tool; its words (
 | timeout | far slower than the unchanged tests, usually a loop the change made endless | counts as caught |
 | survived | every test passed with the change | settled (below) |
 | no tests | no test calls the function in the tests' own process, or, where a change runs the tests of its lines, none runs the lines it changes | work for the sweep (below) |
-| not run | the job ended first (out of time, stopped), or the change's tests ran past its cap | run in a later round, a capped change alone and uncapped; a baseline has none |
+| not run | the job ended first (out of time, stopped), or the change's tests ran past its cap, or its worker passed its memory limit | run in a later round; a capped or memory-stopped change alone, with neither limit; a baseline has none |
 | other | ended any other way: **crashed** (the tool's process that runs the changes died while it ran, so it and the changes running beside it have no outcome), a tool error | looked into, each one; a crashed change is named in the records and not run again by its run |
 
 **The cap.** A change's tests run at most a set time (the project's, 20 minutes by default), or
 3 times their measured time when that is longer; past it the change is stopped and counted **not
 run**, never timeout: a slow survivor would otherwise be scored caught. A later round runs it
 alone, with no cap.
+
+**The memory limit.** A change's worker may use a set memory of its own (the project's
+`worker_gb`, 3 GB by default) beside the run's whole limit; past it the worker is stopped and the
+change counted **not run**, never killed: its worker's growth stopped it, not a test, and a change
+whose tests all pass can grow one past the limit in a long session. A later round runs it alone,
+with no worker limit (it has the runner to itself); the run's own limit still guards the runner.
+
+**Text nothing reads.** A change whose only difference is in text nothing reads is not generated:
+the project names it in its config (`unread_text`): keyword arguments whose string value nothing
+reads (a database read's reason, say) and calls whose string arguments nothing reads (its logging
+calls). No test can tell such a change from the code, so it is never run, never a survivor, and in
+no total.
 
 **The order.** A change's tests run first those that caught another change of the same function,
 then the rest fastest first. Only the order changes, never which tests run or where they stop, so
@@ -333,9 +345,23 @@ tests". `export` puts
 `catchers.jsonl` in a CI job's artifact; `gather` merges the jobs' into the records' folder as
 `catchers/<area>.json` (function, then change, then the test that caught it; a later job's over an
 earlier one's), whether or not it records; and `run` lays the catchers of its modules' areas, with
-any `--catchers` files, into its tree before mutmut starts. `plan --rest` gives each capped change
-a job of its own, where a run of one change by name has no cap; an outcome always stands over a
-capped one.
+any `--catchers` files, into its tree before mutmut starts. `plan --rest` gives each capped change,
+and each one whose worker the run stopped past `worker_gb` (exit code `-SIGUSR1`), a job of its
+own, where a run of one change by name has no cap and no worker limit; an outcome always stands
+over either.
+
+**Text nothing reads**, as the script does it: with the config's `unread_text`, every run starts
+mutmut through `plugins/mutation_launch.py` (`full`, or `run` on stats laid in), which, once mutmut
+has made its changes and before it lists them, compares each change's function with the unchanged
+one (`plugins/mutation_unread.py`, Python's `ast`): a change whose every difference is a string
+literal (a plain string, or an f-string's text) given to a named keyword (`unscoped="..."`) or as a
+positional argument of a named call (fnmatch patterns of the called name, or its tail after a dot:
+`log.info`) is taken out of mutmut's `.meta` files and named in `mutants/unread.txt`. mutmut then
+neither runs nor counts it; a run whose named changes are all such runs nothing. `plan` makes its
+changes the same way, so it never names one; `export` keeps `unread.txt`; `gather` and `plan
+--rest` leave every change it names out, and a job made before the rule is given one from mutmut's
+changes made again at HEAD, where HEAD's code is what the job ran. mutmut's own `do_not_mutate`
+and pragmas can't do this: they work by file or by line, not by argument.
 
 **Stats once per run**, as the script does it: `stats --part k/n` makes one part of a run's stats,
 mutmut's own, through `plugins/mutation_launch.py`, a launcher of mutmut's run pinned to mutmut
@@ -376,7 +402,9 @@ there), and holds only what is the project's own:
     files or single tests by id, each with its reason), and the modules never mutated;
 - how its tree is made ready (`install`), and when a run works in place;
 - the variable its tests read to keep one part of themselves, for the stats' parts (`ci.part_env`);
-- the cap on a change's tests (`change_minutes`);
+- the cap on a change's tests (`change_minutes`), and the memory a change's worker may use
+    (`worker_gb`);
+- the text nothing reads, never mutated (`unread_text`);
 - how modules map to areas: a function of the project's (`module:name`) or the package's first
     folder, the default area, and the prefix left off records' names;
 - the CI side: the repository and workflow the baseline starts, and its jobs' shape (minutes,

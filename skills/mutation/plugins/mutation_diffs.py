@@ -4,12 +4,15 @@ with the copy's own Python, where mutmut is installed.
 Reads {"generate": bool, "names": {change: "src/pkg/x.py"}} on stdin and prints {change: diff} as
 JSON on its last line. With "generate", it first makes the copy's mutants (mutmut's own
 generation, no test run), so the changes of a run made elsewhere, on the same code and the same
-mutmut, read as that run's: mutmut names them in the order it makes them."""
+mutmut, read as that run's: mutmut names them in the order it makes them; those to text nothing
+reads (`$MUTATION_UNREAD`, plugins/mutation_unread.py) are then dropped, as a run drops them."""
 
 import json
 import os
 import sys
 from pathlib import Path
+
+import mutation_unread
 
 
 def main() -> int:
@@ -28,6 +31,7 @@ def main() -> int:
         copy_also_copy_files()
         setup_source_paths()
         create_mutants(os.cpu_count() or 4)
+        mutation_unread.drop(Path("mutants"), mutation_unread.rule_from_env())
     out = {}
     for name, path in asked["names"].items():
         try:

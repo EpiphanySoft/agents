@@ -103,7 +103,32 @@
     },
     "worker_gb": {
       "type": "number",
-      "description": "Optional, 3 when left out: run's default --worker-limit, the GB of its own past which a change's worker is stopped and the change counted killed."
+      "description": "Optional, 3 when left out: run's default --worker-limit, the GB of its own past which a change's worker is stopped and the change counted not run, for a later round that runs it alone, without this limit (the run's own, limit_gb or --limit, still applies)."
+    },
+    "unread_text": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "keywords": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "uniqueItems": true,
+          "description": "Keyword arguments whose string value nothing reads, such as a read's reason (unscoped=\"...\")."
+        },
+        "calls": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Calls whose positional string arguments nothing reads, as fnmatch patterns of the called name or its tail after a dot (\"log.info\" matches self.log.info(...)), such as the logging calls."
+        }
+      },
+      "description": "Optional: text nothing reads, whose string literals are not mutated. A change whose only difference is in such a literal (a plain string, or an f-string's text) is not generated: dropped once mutmut has made the changes, before any runs, so it is neither run nor counted in the records."
     },
     "change_minutes": {
       "type": "number",

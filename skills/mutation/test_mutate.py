@@ -1244,16 +1244,19 @@ def test_configuring_again_replaces_mutmuts_settings(proj):
     assert text.count("[tool.mutmut]") == 1
 
 
-def test_a_worker_past_its_memory_is_named_and_its_change_counted_killed(tmp_path):
+def test_a_worker_past_its_memory_is_named_and_its_change_counted_not_run(tmp_path):
+    """Its worker's growth stopped it, not a test: never killed."""
     workers = {11: ("m.x_f__mutmut_1", 0.8), 12: ("m.x_f__mutmut_2", 3.1),
                13: ("m.x_g__mutmut_1", 3.0)}  # fmt: skip
     assert mutate.runaways(workers, 3.0) == [12]
     meta(tmp_path, "pkg/money.py", [mutate.OUT_OF_MEMORY, 0])
     by_file, _, survivors = mutate.outcomes(tmp_path)
-    assert by_file["pkg/money.py"]["killed"] == 1 and len(survivors) == 1
+    assert by_file["pkg/money.py"]["not run"] == 1 and by_file["pkg/money.py"]["killed"] == 0
+    assert len(survivors) == 1
+    assert mutate.counts(by_file)["not run"] == 1
 
 
-def test_the_signal_that_stops_a_worker_ends_python_with_the_code_counted_killed():
+def test_the_signal_that_stops_a_worker_ends_python_with_the_code_counted_not_run():
     child = subprocess.Popen(
         [sys.executable, "-c", "import time; print('up', flush=True); time.sleep(60)"],
         stdout=subprocess.PIPE, text=True,
@@ -1281,7 +1284,7 @@ def test_a_run_stops_a_worker_past_its_memory_and_ends_with_the_outcomes_and_sur
     proj, stand_ins, monkeypatch, capsys
 ):
     """`run`: the tree's mutmut over the module with the tests that reach it, its workers watched
-    by name, one past `--worker-limit` stopped with the code counted killed, and at the end the
+    by name, one past `--worker-limit` stopped with the code counted not run, and at the end the
     outcomes by file and each survivor's change."""
     monkeypatch.setenv("FAKE_DIFFS", json.dumps({"pkg.money.x_total__mutmut_2": SHOWN}))
     got = mutate.main(["run", "pkg/money.py", "--workers", "2", "--worker-limit", "-1"])
@@ -1291,7 +1294,7 @@ def test_a_run_stops_a_worker_past_its_memory_and_ends_with_the_outcomes_and_sur
     assert "stopped pkg.money.x_total__mutmut_1" in out
     assert "  pkg/money.py " in out and "1 survivors" in out
     by_file, _, survivors = mutate.outcomes(mutate.MUTANTS / "src")
-    assert by_file["pkg/money.py"]["killed"] == 1
+    assert by_file["pkg/money.py"]["not run"] == 1 and by_file["pkg/money.py"]["killed"] == 0
     assert (mutate.WORK / "survivors.txt").read_text().startswith(f"# {survivors[0]}\n def total")
     settings = tomllib.loads((mutate.RUN_DIR / "pyproject.toml").read_text())["tool"]["mutmut"]
     assert settings["only_mutate"] == ["src/pkg/money.py"]
@@ -1442,7 +1445,7 @@ def test_a_file_that_fails_to_collect_in_mutants_alone_is_dropped_and_the_run_go
         "test_beside.py"
     ]
     by_file, _, _ = mutate.outcomes(mutate.MUTANTS / "src")
-    assert by_file["pkg/money.py"]["killed"] == 1, "mutmut ran, after the drop"
+    assert by_file["pkg/money.py"]["survived"] == 1, "mutmut ran, after the drop"
     kept = tmp_path / "kept"
     assert mutate.main(["export", str(kept), "--name", "core-1", "--area", "core",
                         "--modules", "pkg/money.py"]) == 0  # fmt: skip
@@ -1620,7 +1623,7 @@ def test_a_test_that_fails_in_mutmuts_stats_alone_is_dropped_and_mutmut_runs_aga
     assert errors.startswith(f"==== {test}\n") and "beside.txt" in errors and "Traceback" in errors
     assert (tests / "test_mutants_only.py").read_text() == FAILING["test_mutants_only.py"]
     by_file, _, _ = mutate.outcomes(mutate.MUTANTS / "src")
-    assert by_file["pkg/money.py"]["killed"] == 1, "mutmut ran its changes, after the drop"
+    assert by_file["pkg/money.py"]["survived"] == 1, "mutmut ran its changes, after the drop"
 
 
 def test_a_test_that_fails_in_mutmuts_clean_run_alone_is_found_in_that_mode_and_dropped(
@@ -2001,6 +2004,40 @@ def test_a_capped_change_runs_again_alone_in_a_later_round_and_never_over_an_out
     assert mutate.merged(list(jobs.values()))[users] == {
         n[1]: 1, n[2]: 1, n[3]: 0, n[4]: capped}  # fmt: skip
     assert mutate.rest_jobs(jobs)[1] == {"auth-1.r2-1": [n[4]]}
+
+
+def test_a_change_stopped_past_its_workers_memory_runs_again_alone_and_never_over_an_outcome():
+    users = "pkg/auth/users.py"
+    n = [f"pkg.auth.users.py.x_f__mutmut_{i}" for i in range(4)]  # n[1] .. n[3]
+    oom = mutate.OUT_OF_MEMORY
+    jobs = {"auth-1": _job("1", "auth-1", "auth", users, [1, oom, None])}
+    assert mutate.unrun_after(["1"]) == ([], 2)
+    _, names = mutate.rest_jobs(jobs)
+    assert names == {"auth-1.r1-1": [n[3]], "auth-1.r1-2": [n[2]]}, "its own job, alone"
+    # Alone it survives; stopped again elsewhere, it never undoes an outcome.
+    jobs["auth-1.r1-2"] = _job("2", "auth-1.r1-2", "auth", users, [oom, 0, None])
+    assert mutate.merged(list(jobs.values()))[users] == {n[1]: 1, n[2]: 0, n[3]: None}
+
+
+def test_a_run_of_one_change_alone_has_no_worker_limit_and_others_keep_it(
+    proj, stand_ins, monkeypatch, capsys
+):
+    """A later round's job of one change (one stopped past its worker's memory) has the runner to
+    itself: no worker is stopped for its own memory; the run's own limit still stands."""
+    caps = []
+
+    def runaways(workers, cap):
+        caps.append(cap)
+        return list(workers)  # each one stopped, so the stand-in's held worker ends
+
+    monkeypatch.setattr(mutate, "runaways", runaways)
+    one = "pkg.money.x_total__mutmut_1"
+    assert mutate.main(["run", "pkg/money.py", "--worker-limit", "2", "--only", one]) == 0
+    assert caps and set(caps) == {float("inf")}
+    caps.clear()
+    assert mutate.main(["run", "pkg/money.py", "--worker-limit", "2"]) == 0
+    assert caps and set(caps) == {2.0}
+    capsys.readouterr()
 
 
 def test_catchers_go_from_a_jobs_artifact_to_the_areas_record_and_into_the_next_run(
@@ -2608,3 +2645,249 @@ def test_a_stats_part_drops_a_test_that_fails_in_mutants_alone_searching_only_it
     assert ("tests", mutate.MUTANTS, "1/2") in searched, "the search keeps the part's tests"
     meta = json.loads((out / "part-1.meta.json").read_text())
     assert list(meta["failing"]) == [test] and meta["uncollected"] == {}
+
+
+# ---- text nothing reads ------------------------------------------------------------------------
+
+
+def _unread():
+    sys.path.insert(0, str(mutate.PLUGINS))
+    try:
+        import mutation_unread
+    finally:
+        sys.path.remove(str(mutate.PLUGINS))
+    return mutation_unread
+
+
+RULE = {"keywords": ["unscoped"],
+        "calls": ["log.debug", "log.info", "log.warning", "log.error", "log.exception"]}  # fmt: skip
+
+UNREAD_ORIG = """\
+def x_f__mutmut_orig(db, n):
+    rows = db.read(n, unscoped="alerts: evaluate")
+    log.info("read %s rows", len(rows))
+    self.log.warning(f"few rows: {n}")
+    db.keep(n, reason="kept")
+    return n == "all"
+"""
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "dropped"),
+    [
+        ('unscoped="alerts: evaluate"', 'unscoped="XXalerts: evaluateXX"', True),  # a reason
+        ('unscoped="alerts: evaluate"', 'unscoped="ALERTS: EVALUATE"', True),
+        ('"read %s rows"', '"XXread %s rowsXX"', True),  # a log's message
+        ('f"few rows: {n}"', 'f"FEW ROWS: {n}"', True),  # a method's logger, an f-string's text
+        ('unscoped="alerts: evaluate"', "unscoped=None", False),  # not text: the reason gone
+        ('reason="kept"', 'reason="XXkeptXX"', False),  # a keyword the rule doesn't name
+        ('n == "all"', 'n == "XXallXX"', False),  # text the code reads
+        ("len(rows))", "len(None))", False),  # a log's argument, not its text
+        ('"read %s rows", len', '"read %s rows", None', False),
+    ],
+)
+def test_a_change_only_to_text_nothing_reads_is_told_apart_from_any_other(old, new, dropped):
+    unread = _unread()
+    mutant = UNREAD_ORIG.replace("x_f__mutmut_orig", "x_f__mutmut_1")
+    assert old in mutant
+    mutant = mutant.replace(old, new, 1)
+    got = unread.unread_in(UNREAD_ORIG + "\n" + mutant, ["pkg.m.x_f__mutmut_1"], RULE)
+    assert got == (["pkg.m.x_f__mutmut_1"] if dropped else [])
+
+
+def test_text_nothing_reads_needs_a_rule_and_a_change_of_text_and_a_calls_name_or_its_tail():
+    unread = _unread()
+    import ast
+
+    call = ast.parse("self.log.info('x')").body[0].value
+    assert unread.is_unread_call(call.func, ["log.info"])
+    assert not unread.is_unread_call(call.func, ["log.warning"])
+    assert not unread.is_unread_call(ast.parse("f()('x')").body[0].value.func, ["*"])
+    same = UNREAD_ORIG.replace("x_f__mutmut_orig", "x_f__mutmut_1")
+    assert unread.unread_in(UNREAD_ORIG + "\n" + same, ["pkg.m.x_f__mutmut_1"], RULE) == [], (
+        "no difference is no change to text"
+    )
+    assert unread.unread_in("def (:", ["pkg.m.x_f__mutmut_1"], RULE) == []
+    for given in ("", "null", "{}", '{"keywords": []}', "not json", "[1]"):
+        os.environ["MUTATION_UNREAD"] = given
+        try:
+            assert unread.rule_from_env() is None, given
+        finally:
+            del os.environ["MUTATION_UNREAD"]
+
+
+def test_dropping_takes_the_changes_out_of_mutmuts_meta_files_and_names_them(tmp_path):
+    unread = _unread()
+    mutants = tmp_path / "mutants"
+    module = mutants / "src" / "pkg" / "m.py"
+    mutated = UNREAD_ORIG.replace("x_f__mutmut_orig", "x_f__mutmut_1").replace(
+        '"read %s rows"', '"XXread %s rowsXX"')  # fmt: skip
+    kept = UNREAD_ORIG.replace("x_f__mutmut_orig", "x_f__mutmut_2").replace('"all"', '"XXallXX"')
+    write(module, "class C:\n    pass\n\n" + UNREAD_ORIG + "\n" + mutated + "\n" + kept)
+    keys = {"pkg.m.x_f__mutmut_1": None, "pkg.m.x_f__mutmut_2": None}
+    write(module.with_name("m.py.meta"), json.dumps({
+        "exit_code_by_key": keys, "durations_by_key": {}, "hash_by_function_name": {},
+        "estimated_durations_by_key": {"pkg.m.x_f__mutmut_1": 1.0}}))  # fmt: skip
+    assert unread.drop(mutants, None) == set(), "no rule, nothing dropped"
+    assert unread.drop(mutants, RULE) == {"pkg.m.x_f__mutmut_1"}
+    data = json.loads(module.with_name("m.py.meta").read_text())
+    assert data["exit_code_by_key"] == {"pkg.m.x_f__mutmut_2": None}
+    assert data["estimated_durations_by_key"] == {}
+    assert (mutants / "unread.txt").read_text() == "pkg.m.x_f__mutmut_1\n"
+    assert unread.drop(mutants, RULE) == {"pkg.m.x_f__mutmut_1"}, "and again, from its list"
+
+
+def test_the_config_sets_the_text_nothing_reads_and_every_run_then_goes_through_the_launcher(proj):
+    whole = argparse.Namespace(only=None, only_file=None, workers=4)
+    assert mutate.UNREAD is None and mutate.unread_env() == {}
+    write(proj / "mutation.toml", CONFIG + '\n[unread_text]\nkeywords = ["unscoped"]\n'
+          'calls = ["log.info"]\n')  # fmt: skip
+    mutate.setup(proj / "mutation.toml")
+    assert mutate.UNREAD == {"keywords": ["unscoped"], "calls": ["log.info"]}
+    assert json.loads(mutate.unread_env()["MUTATION_UNREAD"]) == mutate.UNREAD
+    assert mutate.mutmut_command(whole)[1:3] == [str(mutate.LAUNCH), "full"]
+    laid = argparse.Namespace(only=None, only_file=None, workers=4, launch="run")
+    assert mutate.mutmut_command(laid)[2] == "run"
+    assert mutate.change_env(whole)["MUTATION_UNREAD"] == mutate.unread_env()["MUTATION_UNREAD"]
+    write(proj / "mutation.toml", CONFIG + '\n[unread_text]\nwords = ["x"]\n')
+    with pytest.raises(mutate.Refused, match="unread_text.words"):
+        mutate.setup(proj / "mutation.toml")
+
+
+def test_the_changes_a_job_dropped_as_unread_are_in_no_outcome_its_export_and_gathers_alike(
+    proj, tmp_path, monkeypatch
+):
+    """`export` keeps the job's unread.txt; its names are left out of every merge, an earlier
+    run's outcome of one (a job made before the rule) too: not survivors, in no total."""
+    monkeypatch.setattr(mutate, "_mutmut_pids", list)
+    meta(mutate.MUTANTS / "src", "pkg/money.py", [1, 0])
+    write(mutate.MUTANTS / "unread.txt", "pkg.money.py.x_f__mutmut_3\n")
+    out = tmp_path / "kept"
+    assert mutate.main(["export", str(out), "--name", "core-1.r1-1", "--area", "core",
+                        "--modules", "pkg/money.py"]) == 0  # fmt: skip
+    assert (out / "unread.txt").read_text() == "pkg.money.py.x_f__mutmut_3\n"
+    before = _job("1", "core-1", "core", "pkg/money.py", [1, 0, 0, None])
+    got = mutate.merged([before, out])["pkg/money.py"]
+    assert "pkg.money.py.x_f__mutmut_3" not in got and got["pkg.money.py.x_f__mutmut_4"] is None
+    by_file, survivors = mutate.outcomes_of([before, out])
+    assert survivors == ["pkg.money.py.x_f__mutmut_2"]
+    assert mutate.counts(by_file)["survived"] == 1 and sum(by_file["pkg/money.py"].values()) == 3
+
+
+def test_a_job_made_before_the_rule_gets_its_unread_changes_from_mutmuts_of_head(
+    proj, monkeypatch
+):
+    """Where HEAD's code is what the job ran; a job with a module changed since keeps none."""
+    monkeypatch.setattr(mutate, "UNREAD", RULE)
+    same = _job("1", "core-1", "core", "pkg/money.py", [1, 0])
+    moved = _job("1", "core-2", "core", "pkg/ledger/post.py", [0])
+    at_head = {"pkg/money.py": "aaa", "pkg/ledger/post.py": "new"}
+    monkeypatch.setattr(mutate, "head_blobs", lambda: at_head)
+    monkeypatch.setattr(mutate, "contents", lambda dirs: ({"pkg/money.py": "aaa",
+                                                           "pkg/ledger/post.py": "old"}, []))  # fmt: skip
+    made = []
+    monkeypatch.setattr(mutate, "make_tree", lambda: None)
+    monkeypatch.setattr(mutate, "configure", lambda modules, tests: made.append(modules))
+
+    def shown(names, generate=False):
+        write(mutate.MUTANTS / "unread.txt", "pkg.money.py.x_f__mutmut_2\n")
+        return {}
+
+    monkeypatch.setattr(mutate, "shown", shown)
+    mutate.unread_at_head([same, moved])
+    assert made == [["pkg/money.py"]]
+    assert (same / "unread.txt").read_text() == "pkg.money.py.x_f__mutmut_2\n"
+    assert not (moved / "unread.txt").exists()
+    made.clear()
+    mutate.unread_at_head([same])
+    assert made == [], "a job with its list keeps it"
+
+
+UNREAD_REAL = """\
+import logging
+
+log = logging.getLogger("pkg")
+
+
+def read(rows, n):
+    picked = [r for r in rows if r > n]
+    log.info("picked %s of %s", len(picked), len(rows))
+    return fetch(picked, unscoped="calc: rows past n")
+
+
+def fetch(rows, unscoped=None):
+    return rows
+"""
+
+UNREAD_TESTS = """\
+from pkg.calc import read
+
+
+def test_read():
+    assert read([1, 5, 9], 4) == [5, 9]
+"""
+
+
+def test_with_the_real_mutmut_the_changes_to_text_nothing_reads_are_never_run_nor_counted(
+    tmp_path,
+):
+    """mutmut itself (skipped where it isn't installed): through the launcher with the rule,
+    the changes to the log's message and the read's reason are gone from mutants/ before any
+    runs, named in unread.txt; every other change has its outcome, as mutmut's own run gives it;
+    and a run naming only dropped changes runs nothing."""
+    pytest.importorskip("mutmut")
+    from importlib.metadata import version
+
+    launch = _launcher()
+    if version("mutmut") != launch.PINNED:
+        pytest.skip(f"mutmut {version('mutmut')}, not the pinned {launch.PINNED}")
+
+    def project(where):
+        write(where / "pyproject.toml", '[project]\nname = "pkg"\nversion = "0"\n\n'
+              '[tool.mutmut]\nsource_paths = ["src"]\nprocess_isolation = "forkserver"\n'
+              'also_copy = ["tests"]\n')  # fmt: skip
+        write(where / "src" / "pkg" / "__init__.py", "")
+        write(where / "src" / "pkg" / "calc.py", UNREAD_REAL)
+        write(where / "tests" / "test_calc.py", UNREAD_TESTS)
+        return where
+
+    def outcomes(where):
+        return {k: v for m in (where / "mutants").rglob("*.meta")
+                for k, v in json.loads(m.read_text())["exit_code_by_key"].items()}  # fmt: skip
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("MUTANT", "PYTEST"))}
+    env["PYTHONPATH"] = str(mutate.PLUGINS)
+
+    def run(where, *argv, rule=None):
+        cmd = [sys.executable, "-c", "import sys; from mutmut.__main__ import cli; cli()", *argv]
+        if rule is not None:
+            cmd = [sys.executable, str(mutate.LAUNCH), "full", *argv[1:]]
+        r = subprocess.run(cmd, cwd=where, env={**env, "MUTATION_UNREAD": json.dumps(rule)},  # noqa: S603
+                           capture_output=True, text=True, timeout=300)  # fmt: skip
+        assert r.returncode == 0, r.stdout + r.stderr
+        return r.stdout + r.stderr
+
+    own = project(tmp_path / "own")
+    run(own, "run", "--max-children", "2")
+    ruled = project(tmp_path / "ruled")
+    said = run(ruled, "run", "--max-children", "2", rule=RULE)
+    gone = set((ruled / "mutants" / "unread.txt").read_text().split())
+    assert gone and f"{len(gone)} changes to text nothing reads not generated" in said
+    shown = {n: launch_diff(own, n) for n in gone}
+    for name, diff in shown.items():
+        changed = [x for x in diff.splitlines() if x[:1] in "+-" and x[:3] not in ("+++", "---")]
+        assert changed and all("picked %s of %s" in x.lower() or "calc: rows past n" in x.lower()
+                   for x in changed), (name, diff)  # fmt: skip
+    assert set(outcomes(ruled)) == set(outcomes(own)) - gone
+    assert outcomes(ruled) == {k: v for k, v in outcomes(own).items() if k not in gone}
+    assert None not in outcomes(ruled).values()
+    again = project(tmp_path / "again")
+    said = run(again, "run", "--max-children", "2", *sorted(gone)[:2], rule=RULE)
+    assert "every change named is to text nothing reads: nothing to run" in said
+
+
+def launch_diff(where, name):
+    """mutmut's diff of a change, in a project it ran in."""
+    cmd = [sys.executable, "-c", "import sys; from mutmut.__main__ import cli; cli()", "show", name]
+    r = subprocess.run(cmd, cwd=where, capture_output=True, text=True, timeout=60)  # noqa: S603
+    return r.stdout
