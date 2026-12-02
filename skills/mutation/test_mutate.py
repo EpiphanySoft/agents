@@ -2360,6 +2360,56 @@ def test_a_changes_lines_are_its_statements_whole_and_its_signature_or_a_cache_k
         "an else: line, in no part: the whole statement")  # fmt: skip
 
 
+STATEFUL = """\
+_MEMO = {}
+_READY = None
+
+
+def lazy():
+    global _READY
+    if _READY is None:
+        _READY = 1
+    return _READY
+
+
+def memo(k):
+    if k not in _MEMO:
+        _MEMO[k] = k * 2
+    return _MEMO[k]
+
+
+def deep(k):
+    _MEMO.get("x", {})["y"] = k
+    return k
+
+
+def own(k, into):
+    seen = {}
+    seen[k] = 1
+    into.items[k] = seen
+    return seen
+
+
+class Box:
+    def put(self, k):
+        self.k = k
+        return k
+"""
+
+
+def test_a_function_that_keeps_state_between_calls_keeps_every_test():
+    """A later test may read what an earlier one's call wrote (a lazy setup, a memo) without
+    running the line that wrote it: a `global`, or a store on a name neither a parameter nor
+    the function's own local, keeps every test of its function; its own and its parameters'
+    stores don't."""
+    span = mutate.changed_span
+    assert span(STATEFUL, "lazy", ["-        _READY = 1", "+        _READY = 2"]) is None
+    assert span(STATEFUL, "memo", ["-    return _MEMO[k]", "+    return None"]) is None
+    assert span(STATEFUL, "deep", ["-    return k", "+    return None"]) is None
+    assert span(STATEFUL, "own", ["-    return seen", "+    return None"]) == {27}
+    assert span(STATEFUL, "Box.put", ["-        return k", "+        return None"]) == {33}
+
+
 def test_the_maps_lines_name_the_tests_that_ran_each_and_set_apart_shared_and_import_lines():
     """A module's lines from its contexts: a test's setup, call or teardown runs a line; a
     shared fixture's (`|shared`), or the import's (no context), is set apart; a test file's

@@ -40,8 +40,8 @@ tests that run the statements it changes: a test that never runs a changed line 
 change apart, so leaving it out changes no outcome. Never fewer than the lines need: a test the map
 didn't measure, or whose path varies from run to run (a property-based test's), always runs; a
 change on lines a fixture shared between tests ran, or code run as it is imported, in its
-function's signature or decorators, or in a function whose results are cached (a later test reads
-what an earlier one ran) runs every test of its function. A change no test's lines reach is "no
+function's signature or decorators, or in a function whose results are cached or that keeps state
+between calls (a later test reads what an earlier one ran) runs every test of its function. A change no test's lines reach is "no
 tests".
 
 **Unsteady outcomes.** A change whose outcome differs between two runs of the same code (killed in
@@ -362,7 +362,9 @@ shared) and `lines/_known.json` (every test measured, and those that vary). `run
 map's lines makes its modules' changes and their diffs as mutmut does, finds each change's lines
 in its function (as `line_of` does), takes each statement whole (a compound statement's header,
 a handler's types), and writes each change's tests, those that vary added, for its session; a
-change in its function's signature or decorators, in a function whose decorator caches, on a
+change in its function's signature or decorators, in a function whose decorator caches or that
+keeps state between calls (a `global` or `nonlocal`, or an item or attribute stored on a name
+that is neither a parameter nor its own local), on a
 shared line, or whose lines aren't found gets no file and runs every test of its function.
 
 **The config** is TOML, checked against `mutation-config.schema.json` (each field's meaning is

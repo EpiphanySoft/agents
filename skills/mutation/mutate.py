@@ -2052,8 +2052,9 @@ def line_of(text: str, function: str, diff: list[str]) -> int | None:
 # a test that never runs a changed line can't tell the change apart, so leaving it out changes no
 # outcome. Never fewer than the lines need: a test the map didn't measure, or whose path varies,
 # always runs; a change on lines run by a shared fixture or outside any test, in its function's
-# signature or decorators (run at import), in a function whose results are cached (a later test
-# reads what an earlier one ran), or whose lines aren't found keeps every test of its function.
+# signature or decorators (run at import), in a function whose results are cached or that keeps
+# state between calls (a later test reads what an earlier one ran), or whose lines aren't found
+# keeps every test of its function.
 
 LINES = "lines"  # the test map's folder of each module's lines
 SHARED = "shared"  # the test map's phase for a fixture shared between tests
@@ -2089,17 +2090,38 @@ def statement_span(body: list[ast.stmt], line: int) -> tuple[int, int] | None:
 
 def cached(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     """Whether a decorator keeps the function's results (`functools.cache`, `lru_cache`,
-    `cached_property`): a later test reads what an earlier one's call ran."""
-    return any("cache" in ast.unparse(d).lower() for d in node.decorator_list)
+    `cached_property`, a memo): a later test reads what an earlier one's call ran."""
+    return any(w in ast.unparse(d).lower() for d in node.decorator_list for w in ("cache", "memo"))
+
+
+def keeps_state(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether the function writes state that outlives its call, which a later test may read
+    without running the line that wrote it (a lazy setup, a memo): a `global` or `nonlocal`, or
+    an item or attribute stored on a name that is neither a parameter nor its own local."""
+    names = {a.arg for a in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs,
+                             *filter(None, [node.args.vararg, node.args.kwarg])]}  # fmt: skip
+    names |= {n.id for n in ast.walk(node) if isinstance(n, ast.Name)
+              and isinstance(n.ctx, ast.Store)}  # fmt: skip
+    for n in ast.walk(node):
+        if isinstance(n, ast.Global | ast.Nonlocal):
+            return True
+        if isinstance(n, ast.Subscript | ast.Attribute) and isinstance(n.ctx, ast.Store | ast.Del):
+            root = n.value
+            while isinstance(root, ast.Subscript | ast.Attribute | ast.Call):
+                root = root.func if isinstance(root, ast.Call) else root.value
+            if not (isinstance(root, ast.Name) and root.id in names):
+                return True
+    return False
 
 
 def changed_span(text: str, function: str, diff: list[str]) -> set[int] | None:
     """The lines whose runs a change can be told apart by: each statement it changes, whole
     (`statement_span`). None where every test of its function must run: its lines not found,
-    a cached function, or a change in its signature or decorators, which run at import."""
+    a cached function or one that keeps state between calls, or a change in its signature or
+    decorators, which run at import."""
     removed = removed_lines(text, function, diff)
     node = function_node(text, function)
-    if not removed or node is None or cached(node):
+    if not removed or node is None or cached(node) or keeps_state(node):
         return None
     top = node.decorator_list[0].lineno if node.decorator_list else node.lineno
     if any(top <= x < node.body[0].lineno for x in removed):
