@@ -2682,8 +2682,12 @@ def x_f__mutmut_orig(db, n):
         ('unscoped="alerts: evaluate"', "unscoped=None", False),  # not text: the reason gone
         ('reason="kept"', 'reason="XXkeptXX"', False),  # a keyword the rule doesn't name
         ('n == "all"', 'n == "XXallXX"', False),  # text the code reads
-        ("len(rows))", "len(None))", False),  # a log's argument, not its text
-        ('"read %s rows", len', '"read %s rows", None', False),
+        ("len(rows))", "len(None))", True),  # a log's value: a diagnostic's too
+        ('"read %s rows", len(rows)', '"read %s rows", ', True),  # an argument gone
+        ('"read %s rows", len', '"read %s rows", exc_info=True, extra={"n": 1}, x=len', True),
+        ('f"few rows: {n}"', 'f"few rows: {n + 1}"', True),
+        ("self.log.warning(", "self.log.error(", False),  # another call, not its arguments
+        ("log.info(", "print(", False),
     ],
 )
 def test_a_change_only_to_text_nothing_reads_is_told_apart_from_any_other(old, new, dropped):
@@ -2832,7 +2836,7 @@ def test_with_the_real_mutmut_the_changes_to_text_nothing_reads_are_never_run_no
     tmp_path,
 ):
     """mutmut itself (skipped where it isn't installed): through the launcher with the rule,
-    the changes to the log's message and the read's reason are gone from mutants/ before any
+    the changes to the log call's arguments and the read's reason are gone from mutants/ before any
     runs, named in unread.txt; every other change has its outcome, as mutmut's own run gives it;
     and a run naming only dropped changes runs nothing."""
     pytest.importorskip("mutmut")
@@ -2876,8 +2880,10 @@ def test_with_the_real_mutmut_the_changes_to_text_nothing_reads_are_never_run_no
     shown = {n: launch_diff(own, n) for n in gone}
     for name, diff in shown.items():
         changed = [x for x in diff.splitlines() if x[:1] in "+-" and x[:3] not in ("+++", "---")]
-        assert changed and all("picked %s of %s" in x.lower() or "calc: rows past n" in x.lower()
+        assert changed and all("log.info(" in x or "calc: rows past n" in x.lower()
                    for x in changed), (name, diff)  # fmt: skip
+    assert any("len(" in x and "None" in x for n in gone for x in shown[n].splitlines()
+               if x.startswith("+")), "a log's value, not only its message"  # fmt: skip
     assert set(outcomes(ruled)) == set(outcomes(own)) - gone
     assert outcomes(ruled) == {k: v for k, v in outcomes(own).items() if k not in gone}
     assert None not in outcomes(ruled).values()

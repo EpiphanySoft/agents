@@ -125,10 +125,10 @@
             "minLength": 1
           },
           "uniqueItems": true,
-          "description": "Calls whose positional string arguments nothing reads, as fnmatch patterns of the called name or its tail after a dot (\"log.info\" matches self.log.info(...)), such as the logging calls."
+          "description": "Calls whose arguments nothing reads, as fnmatch patterns of the called name or its tail after a dot (\"log.info\" matches self.log.info(...)), such as the logging calls: a change anywhere in their arguments (the message, its values, any keyword) is not generated."
         }
       },
-      "description": "Optional: text nothing reads, whose string literals are not mutated. A change whose only difference is in such a literal (a plain string, or an f-string's text) is not generated: dropped once mutmut has made the changes, before any runs, so it is neither run nor counted in the records."
+      "description": "Optional: text nothing reads, not mutated. A change whose only differences are in a named keyword's string literal (a plain string, or an f-string's text) or anywhere in a named call's arguments is not generated: dropped once mutmut has made the changes, before any runs, so it is neither run nor counted in the records."
     },
     "change_minutes": {
       "type": "number",

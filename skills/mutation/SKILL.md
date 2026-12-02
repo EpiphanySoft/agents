@@ -39,9 +39,10 @@ with no worker limit (it has the runner to itself); the run's own limit still gu
 
 **Text nothing reads.** A change whose only difference is in text nothing reads is not generated:
 the project names it in its config (`unread_text`): keyword arguments whose string value nothing
-reads (a database read's reason, say) and calls whose string arguments nothing reads (its logging
-calls). No test can tell such a change from the code, so it is never run, never a survivor, and in
-no total.
+reads (a database read's reason, say) and calls whose arguments nothing reads (its logging calls,
+diagnostics: a change anywhere in their arguments, the message, its values or a keyword such as
+`exc_info=`, counts). No test is meant to tell such a change from the code, so it is never run,
+never a survivor, and in no total.
 
 **The order.** A change's tests run first those that caught another change of the same function,
 then the rest fastest first. Only the order changes, never which tests run or where they stop, so
@@ -354,9 +355,10 @@ over either.
 mutmut through `plugins/mutation_launch.py` (`full`, or `run` on stats laid in), which, once mutmut
 has made its changes and before it lists them, compares each change's function with the unchanged
 one (`plugins/mutation_unread.py`, Python's `ast`): a change whose every difference is a string
-literal (a plain string, or an f-string's text) given to a named keyword (`unscoped="..."`) or as a
-positional argument of a named call (fnmatch patterns of the called name, or its tail after a dot:
-`log.info`) is taken out of mutmut's `.meta` files and named in `mutants/unread.txt`. mutmut then
+literal (a plain string, or an f-string's text) given to a named keyword (`unscoped="..."`) or
+anything in the arguments of a named call (fnmatch patterns of the called name, or its tail after
+a dot: `log.info`), the call itself unchanged, is taken out of mutmut's `.meta` files and named in
+`mutants/unread.txt`. mutmut then
 neither runs nor counts it; a run whose named changes are all such runs nothing. `plan` makes its
 changes the same way, so it never names one; `export` keeps `unread.txt`; `gather` and `plan
 --rest` leave every change it names out, and a job made before the rule is given one from mutmut's

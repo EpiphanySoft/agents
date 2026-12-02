@@ -1,9 +1,10 @@
 """Changes to text nothing reads, dropped from mutmut's mutants/ before any runs: a change whose
-only difference is in a string literal that is the value of a keyword argument the config names
-(`unread_text.keywords`, such as a read's reason) or a positional argument of a call it names
-(`unread_text.calls`, fnmatch patterns of the called name, such as `log.info`). No test can tell
-such a change from the code, so it is not generated: taken out of mutmut's .meta files, so mutmut
-neither runs nor counts it, and named in mutants/unread.txt for the run's records.
+only differences are in a string literal that is the value of a keyword argument the config names
+(`unread_text.keywords`, such as a read's reason), or anywhere in the arguments of a call it names
+(`unread_text.calls`, fnmatch patterns of the called name, such as `log.info`: a diagnostic, its
+message, values and keywords alike). No test is meant to tell such a change from the code, so it
+is not generated: taken out of mutmut's .meta files, so mutmut neither runs nor counts it, and
+named in mutants/unread.txt for the run's records.
 
 mutate.py passes the rule as `$MUTATION_UNREAD` (JSON {"keywords": [...], "calls": [...]}) to
 mutmut's launcher (plugins/mutation_launch.py), which drops the changes once mutmut has made
@@ -58,7 +59,7 @@ def _texts(node: ast.AST) -> bool:
 
 def _same(a, b, rule: dict, text: bool, found: list) -> bool:
     """Whether `a` and `b` are the same but for string literals where `text` allows them to
-    differ, each such difference added to `found`."""
+    differ and the arguments of a call the rule names, each such difference added to `found`."""
     if type(a) is not type(b):
         return False
     if isinstance(a, list):
@@ -72,13 +73,15 @@ def _same(a, b, rule: dict, text: bool, found: list) -> bool:
             found.append(a)
             return True
         return False
+    if isinstance(a, ast.Call) and is_unread_call(a.func, rule["calls"]):
+        if not _same(a.func, b.func, rule, False, found):
+            return False
+        if _dumped(a) != _dumped(b):  # any change to its arguments: the call itself stays
+            found.append(a)
+        return True
     for field in a._fields:
         x, y = getattr(a, field, None), getattr(b, field, None)
-        if isinstance(a, ast.Call) and field == "args" and is_unread_call(a.func, rule["calls"]):
-            ok = len(x) == len(y) and all(
-                _same(p, q, rule, _texts(p), found) for p, q in zip(x, y)
-            )
-        elif isinstance(a, ast.keyword) and field == "value" and a.arg in rule["keywords"]:
+        if isinstance(a, ast.keyword) and field == "value" and a.arg in rule["keywords"]:
             ok = _same(x, y, rule, _texts(x), found)
         elif isinstance(a, ast.JoinedStr) and field == "values":  # an f-string's own text
             ok = len(x) == len(y) and all(
@@ -92,9 +95,14 @@ def _same(a, b, rule: dict, text: bool, found: list) -> bool:
     return True
 
 
+def _dumped(call: ast.Call) -> list[str]:
+    """A call's arguments, positional and keyword, as Python's ast prints them (no positions)."""
+    return [ast.dump(x) for x in (*call.args, *call.keywords)]
+
+
 def text_only(orig: ast.AST, mutant: ast.AST, rule: dict) -> bool:
     """Whether a function's change differs from it only in text nothing reads: a string literal
-    given to a keyword the rule names, or to a call it names (its name aside)."""
+    given to a keyword the rule names, or the arguments of a call it names (its name aside)."""
     found: list = []
     for field in orig._fields:
         if field == "name":
