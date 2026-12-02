@@ -29,7 +29,8 @@ is never changed or deleted by a run. The test map is built afresh every run: a 
 the last one never tries tests added since. `--only` reruns chosen changes (names or globs,
 `pkg.ledger.lots.x__consume__mutmut_*`). The run is stopped if its processes pass the memory
 limit, measured as PSS, since mutmut's workers rename themselves `mutmut: <change>`; a worker
-past its own limit is stopped and its change counted killed. When mutmut's fork server, which
+past its own limit is stopped with `OUT_OF_MEMORY`, its change counted not run, for a later round
+that runs it alone, where no worker limit applies (the run's own limit still does). When mutmut's fork server, which
 runs the changes, crashes, the changes it had in flight are set aside as crashed, never run
 again, and mutmut resumes in the same mutants/ without them, at most `CRASH_ROUNDS` times; a
 crash before any change ran (its stats, its clean run) stops the run. Each change's session
@@ -38,7 +39,11 @@ catchers of its modules' areas in the records, and any `--catchers` names), then
 fastest first by mutmut's stats: only the order, never the tests or mutmut's `-x`, so no outcome
 changes. It records its own first failing test for later runs, and a session still running past
 the config's `change_minutes` (or 3 times its tests' measured time if longer) is stopped with
-`CAPPED`, counted not run; a run of one change by name has no cap. With a map that has its
+`CAPPED`, counted not run; a run of one change by name has no cap. A change to text nothing
+reads (the config's `unread_text`: a string given to a keyword or a call it names, such as a
+log's message) is not generated: mutmut's launcher takes it out of mutants/ once mutmut has made
+the changes, before any runs (plugins/mutation_unread.py), so it is neither run nor counted, and
+names it in mutants/unread.txt, which `export` keeps and the records leave out. With a map that has its
 lines (`--map`, from `testmap`), each change's session runs only the tests that run the lines it
 changes, any the map didn't measure and those whose path varies; with `--stats`, a stats stage's
 stats of this commit are laid into mutants/ for mutmut to load, and its clean run is skipped
@@ -67,7 +72,8 @@ of the run's mutmut stats, every module mutated; `stats-merge` joins the parts f
 those whose settled run is current; with `--parallel N` it makes their changes as mutmut does (no
 test run) and splits a job of more than its share into jobs that each run some (`loans-1.r0-1`);
 with `--rest <run>...`, instead, jobs for the changes those runs left unrun, split by mutmut's
-estimates, and each change stopped past its cap in a job of its own; with `--changed <commit>`,
+estimates, and each change stopped past its cap or its worker's memory limit in a job of its
+own; with `--changed <commit>`,
 the changes on the lines written since it. `export` keeps a job's outcomes, survivors, drops,
 crashed changes, catchers and log for its artifact; `gather` downloads runs' artifacts and
 records each area's first run as `baseline-<area>`, with its survivors and crashed changes, and
@@ -103,18 +109,24 @@ SCHEMA = HERE / "mutation-config.schema.json"
 # mutmut's run, changed: its stats alone (a stats part), or its clean run skipped on stats laid in.
 LAUNCH = PLUGINS / "mutation_launch.py"
 STATS_FILE = "mutmut-stats.json"  # mutmut's stats, in mutants/, which it loads when there
+UNREAD_FILE = "unread.txt"  # in mutants/ and a job's export: its changes to text nothing reads
 
-OUT_OF_MEMORY = -signal.SIGUSR1  # mutmut records a worker stopped so with this exit code
+# A change's worker stopped past its own memory limit (`run_mutmut`) ends with this signal, which
+# mutmut records as this exit code: not run, for a later round that runs it alone, without the
+# worker limit. Never killed: the worker's growth, not a test, stopped it.
+OUT_OF_MEMORY = -signal.SIGUSR1
 # A change in flight when mutmut's fork server crashed, given this exit code by the run so that
 # mutmut, resumed, counts it done: no process ends with it (0 to 255, or a signal's negative).
 CRASHED = 1000
 # A change whose session passed its cap (plugins/mutation_change.py) ends with this code: not
 # run, for a later round that runs it alone, uncapped. Never a timeout, which counts as caught.
 CAPPED = 38
-OUTCOME = {1: "killed", 3: "killed", OUT_OF_MEMORY: "killed", 0: "survived", 5: "no tests",
+OUTCOME = {1: "killed", 3: "killed", OUT_OF_MEMORY: "not run", 0: "survived", 5: "no tests",
            33: "no tests", 34: "skipped",
            36: "timeout", 24: "timeout", -24: "timeout", 152: "timeout", 255: "timeout",
            37: "type check", CRASHED: "crashed", CAPPED: "not run", None: "not run"}  # fmt: skip
+# A change run again alone in a later round: stopped past its cap or its worker's memory limit.
+ALONE = (CAPPED, OUT_OF_MEMORY)
 # A record's outcomes, in this order; "suspicious" and the rest count as not run.
 COUNTED = ("killed", "timeout", "survived", "no tests", "crashed", "not run")
 
@@ -156,6 +168,7 @@ INSTALL = [["uv", "sync", "--frozen", "--group", "mutation", "--quiet"]]
 TESTRUN_ARGS: list[str] = []
 LIMIT_GB, WORKER_GB = 15.0, 3.0
 CHANGE_MINUTES = 20.0
+UNREAD: dict | None = None  # the config's `unread_text` (plugins/mutation_unread.py)
 AREA_HOOK: str | None = None
 DEFAULT_AREA, AREA_PREFIX, AREA_GLOBS = "core", "", ["*"]
 SIZE, PARALLEL = 1000, 20
@@ -226,7 +239,7 @@ def setup(path: Path | str) -> None:
     global TESTMAP, BASELINE, IN_PLACE, UNREACHED, DROPPED, ERRORS, FAILED, STATE, PROJECT_REL
     global PACKAGE
     global REPO, WORKFLOW, EXCLUDE, SLOW, UNFIT, INSTALL, TESTRUN_ARGS, LIMIT_GB, WORKER_GB
-    global CHANGE_MINUTES
+    global CHANGE_MINUTES, UNREAD
     global AREA_HOOK, DEFAULT_AREA, AREA_PREFIX, AREA_GLOBS, SIZE, PARALLEL, LEAST_PER_JOB
     global CHANGED_PER_JOB, JOB_MINUTES, REST_MINUTES, REST_WORKERS, MATRIX, PART_ENV
     path = Path(path).resolve()
@@ -273,6 +286,9 @@ def setup(path: Path | str) -> None:
     LIMIT_GB = float(cfg.get("limit_gb", 15.0))
     WORKER_GB = float(cfg.get("worker_gb", 3.0))
     CHANGE_MINUTES = float(cfg.get("change_minutes", 20.0))
+    text = cfg.get("unread_text", {})
+    UNREAD = ({"keywords": text.get("keywords", []), "calls": text.get("calls", [])}
+              if text.get("keywords") or text.get("calls") else None)  # fmt: skip
     areas = cfg.get("areas", {})
     AREA_HOOK = areas.get("of")
     DEFAULT_AREA = areas.get("default", "core")
@@ -724,10 +740,11 @@ def chosen(args) -> list[str]:
 
 def mutmut_command(args, names: list[str] | None = None) -> list[str]:
     """The tree's mutmut over `names`, or the changes the run chose (`chosen`); through the
-    launcher (plugins/mutation_launch.py) for a stats part (`args.launch` "stats") or a run on
-    stats laid in ("run")."""
+    launcher (plugins/mutation_launch.py) for a stats part (`args.launch` "stats"), a run on
+    stats laid in ("run") or, with the config's `unread_text`, any run ("full"), which drops the
+    changes to text nothing reads."""
     only = chosen(args) if names is None else names
-    launch = getattr(args, "launch", None)
+    launch = getattr(args, "launch", None) or ("full" if UNREAD else None)
     if launch:
         return [tree_python(), str(LAUNCH), launch, "--max-children", str(args.workers), *only]
     return [str(RUN_DIR / ".venv" / "bin" / "mutmut"), "run", "--max-children", str(args.workers),
@@ -749,7 +766,12 @@ def change_env(args) -> dict[str, str]:
            "MUTATION_CAUGHT": str(MUTANTS / "catchers.jsonl")}  # fmt: skip
     if getattr(args, "lines", None):  # each change's tests by its lines (`lay_in_lines`)
         env["MUTATION_LINES"] = str(args.lines)
-    return env
+    return {**env, **unread_env()}
+
+
+def unread_env() -> dict[str, str]:
+    """The config's rule for text nothing reads, for the launcher and the diffs script."""
+    return {"MUTATION_UNREAD": json.dumps(UNREAD)} if UNREAD else {}
 
 
 def run_mutmut(args, resume: bool = False, names: list[str] | None = None) -> tuple[int, bool]:
@@ -774,12 +796,16 @@ def run_mutmut(args, resume: bool = False, names: list[str] | None = None) -> tu
                             stderr=subprocess.STDOUT)  # fmt: skip
     peak, largest, stopped = 0.0, 0.0, threading.Event()
 
+    # A change run alone (a later round's, for one stopped before) has the runner to itself: no
+    # worker limit, the run's own still standing.
+    cap = float("inf") if alone(args) else args.worker_limit
+
     def watch() -> None:
         nonlocal peak, largest
         while proc.poll() is None:
             workers = _workers()
             largest = max([largest, *(gb for _, gb in workers.values())])
-            for pid in runaways(workers, args.worker_limit):
+            for pid in runaways(workers, cap):
                 name, gb = workers[pid]
                 print(f"stopped {name}: {gb:.1f} GB of its own, past {args.worker_limit:.1f} GB")
                 with contextlib.suppress(OSError):
@@ -1214,7 +1240,9 @@ def shown(names: dict[str, str], generate: bool = False) -> dict[str, str]:
     `generate`, of the tree's mutants made afresh."""
     cmd = [tree_python(), str(PLUGINS / "mutation_diffs.py")]
     asked = json.dumps({"generate": generate, "names": names})
-    r = subprocess.run(cmd, cwd=RUN_DIR, input=asked, capture_output=True, text=True, check=True)  # noqa: S603
+    env = {**os.environ, **unread_env()}
+    r = subprocess.run(cmd, cwd=RUN_DIR, input=asked, capture_output=True, text=True, check=True,  # noqa: S603
+                       env=env)  # fmt: skip
     return json.loads(r.stdout.rsplit("\n", 1)[-1])
 
 
@@ -1373,19 +1401,29 @@ def merged(dirs: list[Path]) -> dict[str, dict[str, int | None]]:
     earlier one's, and an outcome over none or capped (a job finishing what another left unrun
     mutates the same modules, and runs only those changes)."""
     out: dict[str, dict[str, int | None]] = defaultdict(dict)
+    gone = unread_of(dirs)
     for d in dirs:
         for rel, keys in codes(d / "src").items():
             for name, code in keys.items():
+                if name in gone:
+                    continue
                 if unrun_rank(code) >= unrun_rank(out[rel].get(name, None)):
                     out[rel][name] = code
     return dict(out)
 
 
+def unread_of(dirs: list[Path]) -> set[str]:
+    """The changes to text nothing reads that the runs `export` kept dropped (`UNREAD_FILE`):
+    left out of the outcomes, though a run made before the rule ran them."""
+    return {n for d in dirs if (d / UNREAD_FILE).exists()
+            for n in (d / UNREAD_FILE).read_text().split()}  # fmt: skip
+
+
 def unrun_rank(code: int | None) -> int:
-    """How far a change's exit code got: none (0), capped (1, its session past its cap: run
-    again alone), an outcome (2). A later run's stands over an earlier one's of the same or
-    less."""
-    return 0 if code is None else 1 if code == CAPPED else 2
+    """How far a change's exit code got: none (0), capped or stopped past its worker's memory
+    limit (1: run again alone), an outcome (2). A later run's stands over an earlier one's of the
+    same or less."""
+    return 0 if code is None else 1 if code in ALONE else 2
 
 
 def outcomes_of(dirs: list[Path]) -> tuple[dict[str, Counter], list[str]]:
@@ -1781,7 +1819,8 @@ def export(args) -> int:
             write_survivors(out / "survivors.txt", survivors, src_of(src))
         except (OSError, subprocess.CalledProcessError, ValueError):
             (out / "survivors.txt").write_text("".join(f"# {n}\n" for n in survivors))
-    for kept in (WORK / "mutmut.log", DROPPED, ERRORS, MUTANTS / "catchers.jsonl"):
+    for kept in (WORK / "mutmut.log", DROPPED, ERRORS, MUTANTS / "catchers.jsonl",
+                 MUTANTS / UNREAD_FILE):  # fmt: skip
         if kept.exists():
             shutil.copy2(kept, out / kept.name)
     job = {"name": args.name, "area": args.area, "modules": args.modules}
@@ -1904,8 +1943,8 @@ def slowest(dirs: list[Path]) -> float:
 
 def rest_jobs(jobs: dict[str, Path]) -> tuple[list[dict], dict[str, list[str]]]:
     """Jobs for the changes the runs left unrun, each baseline job's split by its estimates, a
-    change stopped past its cap in a job of its own (uncapped there), and each new job's
-    changes."""
+    change stopped past its cap or its worker's memory limit in a job of its own (neither applies
+    there), and each new job's changes."""
     by_source: dict[str, list[tuple[str, Path]]] = defaultdict(list)
     for name, d in jobs.items():
         by_source[source_of(name)].append((name, d))
@@ -1921,7 +1960,7 @@ def rest_jobs(jobs: dict[str, Path]) -> tuple[list[dict], dict[str, list[str]]]:
             continue
         codes_now = [(n, c) for keys in merged(dirs).values() for n, c in keys.items()]
         unrun = sorted(n for n, c in codes_now if c is None)
-        capped = sorted(n for n, c in codes_now if c == CAPPED)
+        capped = sorted(n for n, c in codes_now if c in ALONE)
         r = max(round_of(n) for n, _ in named) + 1
         for k, these in enumerate(split_unrun(named, unrun) + [[n] for n in capped], 1):
             name = f"{source}.r{r}-{k}"
@@ -2266,6 +2305,33 @@ def remade(missing: dict[str, str], content: dict[str, str]) -> dict[str, list[s
     return {n: hunk(d) for n, d in got.items() if d}
 
 
+def unread_at_head(dirs: list[Path]) -> None:
+    """Each job `export` kept without the changes it dropped as text nothing reads (a run made
+    before the config's `unread_text`) given them, from mutmut's mutants of its modules made
+    again in a tree of HEAD, where HEAD's code is what the job ran: the same code and mutmut name
+    the same changes. A job with a module changed since keeps none, and its changes count."""
+    lacking = [d for d in dirs if not (d / UNREAD_FILE).exists()]
+    if not UNREAD or not lacking:
+        return
+    content, _ = contents(lacking)
+    at_head = head_blobs()
+    fit = [d for d in lacking
+           if all(f in at_head and content.get(f) == at_head[f] for f in codes(d / "src"))]  # fmt: skip
+    modules = sorted({f for d in fit for f in codes(d / "src")})
+    if not modules:
+        return
+    make_tree()
+    configure(modules, [])
+    shown({}, generate=True)
+    path = MUTANTS / UNREAD_FILE
+    gone = set(path.read_text().split()) if path.exists() else set()
+    for d in fit:
+        these = sorted(n for keys in codes(d / "src").values() for n in keys if n in gone)
+        (d / UNREAD_FILE).write_text("".join(f"{n}\n" for n in these))
+    print(f"{len(gone)} changes to text nothing reads, made again from mutmut's mutants of HEAD, "
+          f"left out of {len(fit)} jobs made before the rule")  # fmt: skip
+
+
 def ran_nothing(dirs: list[Path]) -> bool:
     """Whether a job `export` kept, with those finishing its changes, was stopped before its
     first change had an outcome."""
@@ -2280,6 +2346,8 @@ def gather(args) -> int:
     nothing (stopped before its first change, with nothing finished for it since) is not
     recorded."""
     jobs = downloaded(args.run)
+    unread_at_head([d for d in jobs.values()
+                    if not json.loads((d / "job.json").read_text()).get("unreached")])  # fmt: skip
     by_area: dict[str, list[Path]] = defaultdict(list)
     for d in jobs.values():
         by_area[json.loads((d / "job.json").read_text())["area"]].append(d)
@@ -2425,7 +2493,7 @@ def unrun_after(runs: list[str]) -> tuple[list[str], int]:
             by_source.setdefault(source_of(name), []).append(d)
     empty = sorted(s for s, ds in by_source.items() if ran_nothing(ds))
     left = sum(
-        c is None or c == CAPPED
+        c is None or c in ALONE
         for s, ds in by_source.items()
         if s not in empty
         for keys in merged(ds).values()
@@ -2561,7 +2629,7 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--limit", type=float, default=LIMIT_GB, help="stop past this many GB")
     r.add_argument("--worker-limit", type=float, default=WORKER_GB,
                    help="stop a change's worker past this many GB of its own; the change is "
-                        "killed")  # fmt: skip
+                        "not run, for a later round alone")  # fmt: skip
     r.add_argument("--map", help="a test map (testmap's map.json): its tests are added")
     r.add_argument("--catchers", nargs="*",
                    help="more catchers to order the tests by: an area's file, or a job's "
