@@ -363,9 +363,9 @@ map's lines makes its modules' changes and their diffs as mutmut does, finds eac
 in its function (as `line_of` does), takes each statement whole (a compound statement's header,
 a handler's types), and writes each change's tests, those that vary added, for its session; a
 change in its function's signature or decorators, in a function whose decorator caches or that
-keeps state between calls (a `global` or `nonlocal`, or an item or attribute stored on a name
-that is neither a parameter nor its own local), on a
-shared line, or whose lines aren't found gets no file and runs every test of its function.
+keeps state between calls (a `global`, a `nonlocal` of a name it doesn't own, or an item or
+attribute stored on a name that is neither a parameter nor its own local; a nested function
+sharing the call's own locals keeps nothing past it), on a shared line, or whose lines aren't found gets no file and runs every test of its function.
 
 **The config** is TOML, checked against `mutation-config.schema.json` (each field's meaning is
 there), and holds only what is the project's own:
