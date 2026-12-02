@@ -23,8 +23,17 @@ always settles one way. The examples here use mutmut, a Python tool; its words (
 | timeout | far slower than the unchanged tests, usually a loop the change made endless | counts as caught |
 | survived | every test passed with the change | settled (below) |
 | no tests | no test calls the function in the tests' own process, so none of its changes ran | work for the sweep (below) |
-| not run | the job ended first (out of time, stopped) | run in a later round; a baseline has none |
+| not run | the job ended first (out of time, stopped), or the change's tests ran past its cap | run in a later round, a capped change alone and uncapped; a baseline has none |
 | other | ended any other way: **crashed** (the tool's process that runs the changes died while it ran, so it and the changes running beside it have no outcome), a tool error | looked into, each one; a crashed change is named in the records and not run again by its run |
+
+**The cap.** A change's tests run at most a set time (the project's, 20 minutes by default), or
+3 times their measured time when that is longer; past it the change is stopped and counted **not
+run**, never timeout: a slow survivor would otherwise be scored caught. A later round runs it
+alone, with no cap.
+
+**The order.** A change's tests run first those that caught another change of the same function,
+then the rest fastest first. Only the order changes, never which tests run or where they stop, so
+no outcome does; a caught change reaches its failing test sooner.
 
 **Unsteady outcomes.** A change whose outcome differs between two runs of the same code (killed in
 one, survived in the other) shows a test that isn't reliable, often one that depends on timing: it
@@ -253,9 +262,10 @@ python <skill>/mutate.py --config <project>/mutation.toml <command> ...
 ```
 
 Its commands: `run <module>...` (with `--tests`, `--workers`, `--only`, `--only-file`, `--map`,
-`--limit`, `--worker-limit`), `preflight [<module>...]`, `summary`, `check <change> <test file>`,
-`record <name> --first | --pr N`, and the CI baseline's `testrun`, `testmap`, `plan`, `export`,
-`gather`, `baseline` and `stale`. `mutate.py --help` and the script's docstring say what each does.
+`--catchers`, `--limit`, `--worker-limit`), `preflight [<module>...]`, `summary`, `check <change>
+<test file>`, `record <name> --first | --pr N`, and the CI baseline's `testrun`, `testmap`, `plan`,
+`export`, `gather`, `baseline` and `stale`. `mutate.py --help` and the script's docstring say what
+each does.
 Exit status: 0 done; 1 a run stopped or a check failed; 2 a bad config or arguments, or changes
 not committed to what a run would test.
 
@@ -295,6 +305,21 @@ before any change ran (mutmut's stats or its clean run) stops the run. The summa
 crashed changes, `export` lists them in its `job.json`, and `gather` and `record` count them as
 crashed and copy their names into the area's record as `crashed`.
 
+**A change's session**, as the script does it: mutmut runs each change's tests in a pytest
+session of its own, given as a set and stopped at the first failure (`-x`). The plugin
+`plugins/mutation_change.py`, loaded in every session, acts in a change's: it orders the tests,
+first those that caught other changes of the function (most first), then the rest fastest first
+by mutmut's own per-test times (its stats); it appends the change's first failing test to
+`mutants/catchers.jsonl` (function, change, test); and it stops a session past its cap with a
+dedicated exit code, counted not run. The cap is the config's `change_minutes` (20 by default),
+or 3 times the tests' measured time in mutmut's stats if that is longer. `export` puts
+`catchers.jsonl` in a CI job's artifact; `gather` merges the jobs' into the records' folder as
+`catchers/<area>.json` (function, then change, then the test that caught it; a later job's over an
+earlier one's), whether or not it records; and `run` lays the catchers of its modules' areas, with
+any `--catchers` files, into its tree before mutmut starts. `plan --rest` gives each capped change
+a job of its own, where a run of one change by name has no cap; an outcome always stands over a
+capped one.
+
 **The config** is TOML, checked against `mutation-config.schema.json` (each field's meaning is
 there), and holds only what is the project's own:
 
@@ -303,6 +328,7 @@ there), and holds only what is the project's own:
 - which tests a run never uses: the slow ones (a pattern on file names) and the unfit list (test
     files or single tests by id, each with its reason), and the modules never mutated;
 - how its tree is made ready (`install`), and when a run works in place;
+- the cap on a change's tests (`change_minutes`);
 - how modules map to areas: a function of the project's (`module:name`) or the package's first
     folder, the default area, and the prefix left off records' names;
 - the CI side: the repository and workflow the baseline starts, and its jobs' shape (minutes,
