@@ -183,6 +183,12 @@
           "type": "integer",
           "minimum": 1,
           "description": "The most jobs one workflow run takes (256, GitHub's); more wait for the next round."
+        },
+        "part_env": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "The environment variable the project's tests read as k/n to keep only their k-th of n parts, split as the project's own CI splits them: the stats stage's parts (stats --part k/n) set it over every fast test file. Without it, a part is every n-th test file."
         }
       }
     }

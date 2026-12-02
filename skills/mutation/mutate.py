@@ -4,12 +4,13 @@ config (mutation-config.schema.json beside this script; SKILL.md, *Scripts*):
 
     mutate.py [--config mutation.toml] run <module>... [--tests FILE...] [--workers N]
                                            [--only NAME...] [--only-file FILE] [--map MAP]
-                                           [--catchers FILE...]
+                                           [--catchers FILE...] [--stats DIR]
     mutate.py preflight [<module>...]
     mutate.py summary
     mutate.py check <change> <test file>
     mutate.py record <name> --first | --pr N [--found '#n'...] [--equivalent N] [--from DIR...]
     mutate.py testrun | testmap | plan [--rest <run>...] | export <dir> | gather <run>...
+    mutate.py stats --part k/n --out DIR | stats-merge DIR --out DIR
     mutate.py baseline [--repo R] [--ref REF] [--jobs NAME...] | stale
 
 `run` tests HEAD: mutmut changes the code it tests, so it works in a tree of its own, a git
@@ -37,9 +38,13 @@ catchers of its modules' areas in the records, and any `--catchers` names), then
 fastest first by mutmut's stats: only the order, never the tests or mutmut's `-x`, so no outcome
 changes. It records its own first failing test for later runs, and a session still running past
 the config's `change_minutes` (or 3 times its tests' measured time if longer) is stopped with
-`CAPPED`, counted not run; a run of one change by name has no cap. At the end, and with
-`summary`, it prints the outcomes by file, the survivors by function and the crashed changes,
-and writes each survivor's change to survivors.txt.
+`CAPPED`, counted not run; a run of one change by name has no cap. With a map that has its
+lines (`--map`, from `testmap`), each change's session runs only the tests that run the lines it
+changes, any the map didn't measure and those whose path varies; with `--stats`, a stats stage's
+stats of this commit are laid into mutants/ for mutmut to load, and its clean run is skipped
+(plugins/mutation_launch.py). At the end, and with `summary`, it prints the outcomes by file, the
+survivors by function and the crashed changes, and writes each survivor's change to
+survivors.txt.
 
 `preflight` makes the tree as a run does and collects every test file a job may use in its
 mutants/, as mutmut's stats collect them (with the modules named, their changes made first),
@@ -54,9 +59,11 @@ area, with its pull request, the bugs it found, the equivalents left and each mo
 a module changed since shows its run as stale. `--from` reads runs `export` kept instead.
 
 The CI baseline runs every module on a workflow's runners side by side. `testrun` runs the tests
-under coverage, each test's file its context; `testmap` combines the parts into
-<scratch>/testmap/map.json, each module's reaching test files, which `run --map` adds to those
-importing it. `plan` packs each area's modules into jobs of about `--size` code lines, leaving out
+under coverage, each test's setup, call and teardown a context of its own; `testmap` combines the
+parts into <scratch>/testmap/map.json, each module's reaching test files, which `run --map` adds
+to those importing it, and lines/, the tests that ran each line. `stats --part k/n` makes one part
+of the run's mutmut stats, every module mutated; `stats-merge` joins the parts for `run
+--stats`. `plan` packs each area's modules into jobs of about `--size` code lines, leaving out
 those whose settled run is current; with `--parallel N` it makes their changes as mutmut does (no
 test run) and splits a job of more than its share into jobs that each run some (`loans-1.r0-1`);
 with `--rest <run>...`, instead, jobs for the changes those runs left unrun, split by mutmut's
@@ -93,6 +100,9 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PLUGINS = HERE / "plugins"  # the pytest plugins and the diffs script, on PYTHONPATH where used
 SCHEMA = HERE / "mutation-config.schema.json"
+# mutmut's run, changed: its stats alone (a stats part), or its clean run skipped on stats laid in.
+LAUNCH = PLUGINS / "mutation_launch.py"
+STATS_FILE = "mutmut-stats.json"  # mutmut's stats, in mutants/, which it loads when there
 
 OUT_OF_MEMORY = -signal.SIGUSR1  # mutmut records a worker stopped so with this exit code
 # A change in flight when mutmut's fork server crashed, given this exit code by the run so that
@@ -151,6 +161,7 @@ DEFAULT_AREA, AREA_PREFIX, AREA_GLOBS = "core", "", ["*"]
 SIZE, PARALLEL = 1000, 20
 LEAST_PER_JOB, CHANGED_PER_JOB = 500, 100
 JOB_MINUTES, REST_MINUTES, REST_WORKERS, MATRIX = 330, 240, 4, 256
+PART_ENV: str | None = None
 POLL = 300  # seconds between looks at a workflow run under way
 READ_WAITS = (10, 30, 60)  # seconds before each try again of a failed gh read of a run
 
@@ -217,7 +228,7 @@ def setup(path: Path | str) -> None:
     global REPO, WORKFLOW, EXCLUDE, SLOW, UNFIT, INSTALL, TESTRUN_ARGS, LIMIT_GB, WORKER_GB
     global CHANGE_MINUTES
     global AREA_HOOK, DEFAULT_AREA, AREA_PREFIX, AREA_GLOBS, SIZE, PARALLEL, LEAST_PER_JOB
-    global CHANGED_PER_JOB, JOB_MINUTES, REST_MINUTES, REST_WORKERS, MATRIX
+    global CHANGED_PER_JOB, JOB_MINUTES, REST_MINUTES, REST_WORKERS, MATRIX, PART_ENV
     path = Path(path).resolve()
     try:
         cfg = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -272,6 +283,7 @@ def setup(path: Path | str) -> None:
     LEAST_PER_JOB, CHANGED_PER_JOB = ci.get("least_per_job", 500), ci.get("changed_per_job", 100)
     JOB_MINUTES, REST_MINUTES = ci.get("job_minutes", 330), ci.get("rest_minutes", 240)
     REST_WORKERS, MATRIX = ci.get("rest_workers", 4), ci.get("matrix", 256)
+    PART_ENV = ci.get("part_env")
     _area_function.cache_clear()
 
 
@@ -531,12 +543,16 @@ def uncollected(tests: list[str], modules: list[str]) -> tuple[dict[str, str], d
     return dropped, on_tree
 
 
-def failing_in_mutants(tests: list[str], deselect: list[str], seen: dict) -> dict[str, str]:
+def failing_in_mutants(
+    tests: list[str], deselect: list[str], seen: dict, env: dict[str, str] | None = None
+) -> dict[str, str]:
     """The tests that fail in mutants/, run in the mode mutmut's session that failed ran them
-    (`seen`, as `mutation_report` wrote it), going on past a failure so every one is found; with
-    the one mutmut saw."""
+    (`seen`, as `mutation_report` wrote it) and with its `env` (a stats part's, which keeps its
+    part of the tests), going on past a failure so every one is found; with the one mutmut
+    saw."""
     args = [*TEST_ARGS, *tests, *pytest_args(deselect)]
-    found = reported("tests", args, MUTANTS, tree_python(), mutants_env(seen["mode"]))
+    found = reported("tests", args, MUTANTS, tree_python(),
+                     {**mutants_env(seen["mode"]), **(env or {})})  # fmt: skip
     return {**seen["failed"], **found}
 
 
@@ -648,7 +664,8 @@ def _mutmut_pids() -> list[int]:
             continue
         try:
             cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode()
-            if not (cmd.startswith("mutmut: ") or "/bin/mutmut run" in cmd):
+            if not (cmd.startswith("mutmut: ") or "/bin/mutmut run" in cmd
+                    or LAUNCH.name in cmd):  # fmt: skip
                 continue
             if Path(f"/proc/{pid}/cwd").resolve().is_relative_to(RUN_DIR.resolve()):
                 out.append(int(pid))
@@ -706,8 +723,13 @@ def chosen(args) -> list[str]:
 
 
 def mutmut_command(args, names: list[str] | None = None) -> list[str]:
-    """The tree's mutmut over `names`, or the changes the run chose (`chosen`)."""
+    """The tree's mutmut over `names`, or the changes the run chose (`chosen`); through the
+    launcher (plugins/mutation_launch.py) for a stats part (`args.launch` "stats") or a run on
+    stats laid in ("run")."""
     only = chosen(args) if names is None else names
+    launch = getattr(args, "launch", None)
+    if launch:
+        return [tree_python(), str(LAUNCH), launch, "--max-children", str(args.workers), *only]
     return [str(RUN_DIR / ".venv" / "bin" / "mutmut"), "run", "--max-children", str(args.workers),
             *only]  # fmt: skip
 
@@ -723,8 +745,11 @@ def change_env(args) -> dict[str, str]:
     """What each change's session reads (plugins/mutation_change.py): its cap in seconds (none,
     "0", for a change run alone), the catchers laid in, and where it records its own."""
     cap = 0 if alone(args) else round(CHANGE_MINUTES * 60)
-    return {"MUTATION_CAP": str(cap), "MUTATION_CATCHERS": str(WORK / "catchers.json"),
-            "MUTATION_CAUGHT": str(MUTANTS / "catchers.jsonl")}  # fmt: skip
+    env = {"MUTATION_CAP": str(cap), "MUTATION_CATCHERS": str(WORK / "catchers.json"),
+           "MUTATION_CAUGHT": str(MUTANTS / "catchers.jsonl")}  # fmt: skip
+    if getattr(args, "lines", None):  # each change's tests by its lines (`lay_in_lines`)
+        env["MUTATION_LINES"] = str(args.lines)
+    return env
 
 
 def run_mutmut(args, resume: bool = False, names: list[str] | None = None) -> tuple[int, bool]:
@@ -734,8 +759,12 @@ def run_mutmut(args, resume: bool = False, names: list[str] | None = None) -> tu
     hold each outcome it saved, over `names` (`mutmut_command`), its log added to the last."""
     if not resume:
         shutil.rmtree(MUTANTS, ignore_errors=True)
+        if getattr(args, "stats_file", None):  # mutmut loads its stats from mutants/
+            MUTANTS.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(args.stats_file, MUTANTS / STATS_FILE)
     FAILED.unlink(missing_ok=True)
-    env = with_plugins({**os.environ, "MUTATION_FAILED": str(FAILED), **change_env(args)})
+    env = with_plugins({**os.environ, "MUTATION_FAILED": str(FAILED), **change_env(args),
+                        **getattr(args, "env", {})})  # fmt: skip
     log = (WORK / "mutmut.log").open("a" if resume else "w")
     if resume:
         log.write(f"\n{RESUMED}\n")
@@ -784,6 +813,68 @@ def failed_in_mutmut() -> dict | None:
     return seen if seen["failed"] else None
 
 
+class Stopped(Exception):
+    """A run stopped before or between mutmut's rounds, having said why: exit status 1."""
+
+
+def kept_drops(said: str) -> None:
+    """Drops said, printed and kept in the run's `DROPPED`."""
+    print(said, end="")
+    DROPPED.parent.mkdir(parents=True, exist_ok=True)
+    with DROPPED.open("a") as kept:
+        kept.write(said)
+
+
+def rounds(args, modules: list[str], tests: list[str], deselect: list[str]):
+    """mutmut over `modules` with `tests`, those in `deselect` left out, from a fresh mutants/:
+    first the test files that fail to collect in mutants/ alone are dropped, then, round after
+    round (`DROP_ROUNDS`), the tests that fail in its stats or clean run. Its exit code, whether
+    it was stopped past the memory limit, and its drops as {"uncollected": {file: error},
+    "failing": {test: error}}; `Stopped` when a test fails on the tree too, every test file is
+    dropped, or a test still fails after the last round."""
+    drops: dict[str, dict[str, str]] = {"uncollected": {}, "failing": {}}
+    configure(modules, tests, deselect)
+    dropped, failing = uncollected(tests, [])
+    if failing:
+        print(said_failing(failing) + "stopped before mutmut: fix these first", end="")
+        raise Stopped
+    if dropped:
+        kept_drops(said_dropped(dropped))
+        keep_errors(dropped)
+        drops["uncollected"] = dropped
+        tests = [t for t in tests if t not in dropped]
+        if not tests:
+            print("every test file was dropped: nothing run")
+            raise Stopped
+        configure(modules, tests, deselect)
+    for _ in range(DROP_ROUNDS):
+        code, stopped = run_mutmut(args)
+        seen = None if stopped else failed_in_mutmut()
+        if seen is None:
+            return code, stopped, drops
+        # A test failed in mutmut's stats or clean run, which stop at the first: every test that
+        # fails in mutants/ is found, and each run once on the checkout's tree.
+        what = "stats" if seen["mode"] == "stats" else "clean run"
+        print(f"a test failed in mutmut's {what}: finding every test that fails in mutants/")
+        found = failing_in_mutants(tests, deselect, seen, getattr(args, "env", {}))
+        real = failing_on_tree(sorted(found))
+        if real:
+            print(said_failing(real, ran=True) + "stopped: fix these first", end="")
+            raise Stopped
+        new = {t: e for t, e in found.items() if t not in deselect}
+        if not new:
+            print(f"mutmut's {what} failed, and no test fails in mutants/ run alone: see the log")
+            raise Stopped
+        kept_drops(said_dropped(new, ran=True))
+        keep_errors(new)
+        drops["failing"].update(new)
+        deselect = [*deselect, *sorted(new)]
+        configure(modules, tests, deselect)
+        print(f"mutmut again, without {len(new)} dropped")
+    print(f"a test still fails in mutmut's stats or clean run after {DROP_ROUNDS} rounds")
+    raise Stopped
+
+
 def run(args) -> int:
     testmap = json.loads(Path(args.map).read_text()) if args.map else None
     tests = tests_for(args.modules, args.tests or [], testmap)
@@ -804,50 +895,12 @@ def run(args) -> int:
     refuse_dirty(under_test(args.modules, tests))
     make_tree()
     lay_in_catchers(args.modules, args.catchers or [])
-    deselect = unfit_ids()
-    configure(args.modules, tests, deselect)
-    dropped, failing = uncollected(tests, [])
-    if failing:
-        print(said_failing(failing) + "stopped before mutmut: fix these first", end="")
-        return 1
-    if dropped:
-        said = said_dropped(dropped)
-        print(said, end="")
-        DROPPED.write_text(said)
-        keep_errors(dropped)
-        tests = [t for t in tests if t not in dropped]
-        if not tests:
-            print("every test file was dropped: nothing run")
-            return 1
-        configure(args.modules, tests, deselect)
-    for _ in range(DROP_ROUNDS):
-        code, stopped = run_mutmut(args)
-        seen = None if stopped else failed_in_mutmut()
-        if seen is None:
-            break
-        # A test failed in mutmut's stats or clean run, which stop at the first: every test that
-        # fails in mutants/ is found, and each run once on the checkout's tree.
-        what = "stats" if seen["mode"] == "stats" else "clean run"
-        print(f"a test failed in mutmut's {what}: finding every test that fails in mutants/")
-        found = failing_in_mutants(tests, deselect, seen)
-        real = failing_on_tree(sorted(found))
-        if real:
-            print(said_failing(real, ran=True) + "stopped: fix these first", end="")
-            return 1
-        new = {t: e for t, e in found.items() if t not in deselect}
-        if not new:
-            print(f"mutmut's {what} failed, and no test fails in mutants/ run alone: see the log")
-            return 1
-        said = said_dropped(new, ran=True)
-        print(said, end="")
-        with DROPPED.open("a") as kept:
-            kept.write(said)
-        keep_errors(new)
-        deselect = [*deselect, *sorted(new)]
-        configure(args.modules, tests, deselect)
-        print(f"mutmut again, without {len(new)} dropped")
-    else:
-        print(f"a test still fails in mutmut's stats or clean run after {DROP_ROUNDS} rounds")
+    tests, deselect = stats_given(args, tests)
+    deselect = [*unfit_ids(), *deselect]
+    lay_in_lines(args, tests, deselect)
+    try:
+        code, stopped, _ = rounds(args, args.modules, tests, deselect)
+    except Stopped:
         return 1
     if code and not stopped:
         code, stopped = past_crashes(args, code)
@@ -950,6 +1003,145 @@ def _progress() -> str:
         return "starting"
     lines = [x for x in tail.replace("\r", "\n").split("\n") if x.strip()]
     return lines[-1].strip()[:100] if lines else "starting"
+
+
+# ---- stats once per run ------------------------------------------------------------------------
+# mutmut's stats (each test's time, and the tests that reach each function) are the same for every
+# job of a run's commit, and take a third of a job's time: a stats stage makes them once, in parts
+# side by side (`stats --part k/n`, every module mutated so every function is traced), merged
+# (`stats-merge`) by union, since they are per test and per function. A job's `run --stats` lays
+# the merged file into mutants/, where mutmut loads it and only lists the tests, and skips its
+# clean run: the stage ran the same tests on the same code and stops at the first failure.
+
+
+def part_of(text: str) -> tuple[int, int]:
+    """`k/n` as (k, n), 1 <= k <= n."""
+    m = re.fullmatch(r"(\d+)/(\d+)", text)
+    if not m or not 1 <= int(m[1]) <= int(m[2]):
+        raise Refused(f"--part {text}: k/n, with 1 <= k <= n")
+    return int(m[1]), int(m[2])
+
+
+def head() -> str:
+    return git("rev-parse", "HEAD").strip()
+
+
+def stats(args) -> int:
+    """One part of a run's stats: mutmut's own, over every module (so every function is traced)
+    and the part's tests, the tests that fail in mutants/ alone dropped as a run drops them;
+    kept in `--out` as part-<k>.json, with its commit and drops in part-<k>.meta.json."""
+    k, n = part_of(args.part)
+    files = [f"tests/{f.name}" for f in fast_tests()]
+    # The project's own split by test (its CI's parts), or every n-th test file.
+    tests = files if PART_ENV else files[k - 1 :: n]
+    modules = list(project_modules())
+    said = f", {PART_ENV}={k}/{n}" if PART_ENV else ""
+    print(f"stats part {k} of {n}: {len(modules)} modules, {len(tests)} test files{said}")
+    DROPPED.unlink(missing_ok=True)
+    ERRORS.unlink(missing_ok=True)
+    refuse_dirty(under_test(modules, tests))
+    make_tree()
+    args.launch, args.env = "stats", ({PART_ENV: f"{k}/{n}"} if PART_ENV else {})
+    args.only = args.only_file = None
+    try:
+        code, stopped, drops = rounds(args, modules, tests, unfit_ids())
+    except Stopped:
+        return 1
+    if code or stopped or not (MUTANTS / STATS_FILE).exists():
+        print(f"mutmut's stats did not finish (exit {code}): see {WORK / 'mutmut.log'}")
+        return 1
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(MUTANTS / STATS_FILE, out / f"part-{k}.json")
+    meta = {"commit": head(), "part": k, "parts": n, **drops}
+    (out / f"part-{k}.meta.json").write_text(json.dumps(meta, indent=1) + "\n")
+    print(f"{out / f'part-{k}.json'}: stats of part {k} of {n}")
+    return 0
+
+
+def merged_stats(paths: list[Path]) -> dict:
+    """mutmut's stats files of the parts as one, in the fields `load_stats` reads: the tests that
+    reached each function (their union), each test's time and the time the stats took. Without
+    the fields that tie them to one run's settings (its config's fingerprint, the files it
+    watched, its commit, its functions' hashes and callers), which would have mutmut start its
+    stats afresh in a job whose tests are a few of the stage's; the stage's commit is checked
+    instead (`stats_given`)."""
+    reach: dict[str, set[str]] = defaultdict(set)
+    took: dict[str, float] = {}
+    spent = 0.0
+    for path in paths:
+        part = json.loads(path.read_text())
+        for function, tests in part["tests_by_mangled_function_name"].items():
+            reach[function].update(tests)
+        for test, seconds in part["duration_by_test"].items():
+            took[test] = max(seconds, took.get(test, 0.0))
+        spent += part.get("stats_time") or 0.0
+    return {"tests_by_mangled_function_name": {f: sorted(t) for f, t in sorted(reach.items())},
+            "duration_by_test": dict(sorted(took.items())), "stats_time": spent}  # fmt: skip
+
+
+def stats_merge(args) -> int:
+    """The parts in `dir` as one stats file in `--out`, with stats.json: their commit, their
+    count and every part's drops. Refused unless every part of one split of one commit is
+    there."""
+    src = Path(args.dir)
+    metas = [json.loads(p.read_text()) for p in sorted(src.glob("part-*.meta.json"))]
+    commits = {m["commit"] for m in metas}
+    counts = {m["parts"] for m in metas}
+    if len(commits) != 1 or len(counts) != 1:
+        print(f"refused: the stats parts in {src} are of {len(commits)} commits and "
+              f"{len(counts)} splits, not one of each", file=sys.stderr)  # fmt: skip
+        return 1
+    n = counts.pop()
+    missing = sorted(set(range(1, n + 1)) - {m["part"] for m in metas})
+    if missing:
+        print(f"refused: stats part(s) {', '.join(map(str, missing))} of {n} missing in {src}",
+              file=sys.stderr)  # fmt: skip
+        return 1
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    made = merged_stats([src / f"part-{k}.json" for k in range(1, n + 1)])
+    (out / STATS_FILE).write_text(json.dumps(made) + "\n")
+    meta = {"commit": commits.pop(), "parts": n, "uncollected": {}, "failing": {}}
+    for m in metas:
+        meta["uncollected"].update(m.get("uncollected", {}))
+        meta["failing"].update(m.get("failing", {}))
+    (out / "stats.json").write_text(json.dumps(meta, indent=1) + "\n")
+    print(f"{out / STATS_FILE}: {n} parts, {len(made['duration_by_test'])} tests, "
+          f"{len(made['tests_by_mangled_function_name'])} functions reached")  # fmt: skip
+    return 0
+
+
+def stats_given(args, tests: list[str]) -> tuple[list[str], list[str]]:
+    """With `--stats`, a stats stage's merged file for mutmut to load (`run_mutmut`) and its clean
+    run skipped, when the stage ran this commit; any other commit's are passed over, and mutmut
+    makes its own. The stage's drops among the run's tests are dropped here too, and kept in its
+    drops as its own. The run's tests and the tests it deselects."""
+    args.stats_file, args.launch = None, None
+    if not getattr(args, "stats", None):
+        return tests, []
+    given = Path(args.stats)
+    try:
+        made = json.loads((given / "stats.json").read_text())
+    except (OSError, ValueError):
+        print(f"no stats stage's stats in {given}: mutmut makes its own")
+        return tests, []
+    if made.get("commit") != head():
+        print(f"the stats in {given} are of {made.get('commit')}, not this commit: mutmut makes "
+              "its own")  # fmt: skip
+        return tests, []
+    args.stats_file, args.launch = given / STATS_FILE, "run"
+    files = {f: e for f, e in made.get("uncollected", {}).items() if f in tests}
+    ids = {t: e for t, e in made.get("failing", {}).items() if t.split("::")[0] in tests}
+    if files:
+        kept_drops(said_dropped(files))
+        keep_errors(files)
+    if ids:
+        kept_drops(said_dropped(ids, ran=True))
+        keep_errors(ids)
+    print(f"stats from the stats stage of this commit ({made['parts']} parts): mutmut loads them "
+          "and skips its clean run")  # fmt: skip
+    return [t for t in tests if t not in files], sorted(ids)
 
 
 # ---- outcomes and survivors --------------------------------------------------------------------
@@ -1481,10 +1673,12 @@ def write_changes(out: Path, names: dict[str, list[str]]) -> None:
 
 
 def testrun(_args) -> int:
-    """The fast tests under coverage, each test's file its context: one part of the map."""
+    """The fast tests under coverage, each test's setup, call and teardown a context of its own
+    (plugins/mutation_testmap.py): one part of the map."""
     TESTMAP.mkdir(parents=True, exist_ok=True)
+    varies = TESTMAP / f"varies-{os.urandom(6).hex()}.txt"  # the parts' folders merge into one
     env = with_plugins({**os.environ, "COVERAGE_FILE": str(TESTMAP / ".coverage"),
-                        "COVERAGE_CORE": "ctrace"})  # fmt: skip
+                        "COVERAGE_CORE": "ctrace", "MUTATION_VARIES": str(varies)})  # fmt: skip
     files = [f"tests/{f.name}" for f in fast_tests()]
     cmd = [sys.executable, "-m", "coverage", "run", "-m", "pytest", "-q", *TESTRUN_ARGS,
            "-p", "mutation_testmap", *files]  # fmt: skip
@@ -1494,8 +1688,42 @@ def testrun(_args) -> int:
     return 0
 
 
+def module_map(by_line: dict[int, list[str]]) -> tuple[list[str], dict | None]:
+    """A module's measurements, by line, as the test files that reach it and its lines: {"tests":
+    [id], "lines": {line: [index]}, "shared": [line]}, a line run outside any test (as the code
+    is imported) or by a shared fixture among the shared. A context of a test's file alone (an
+    older map's) gives its files, and no lines."""
+    files: set[str] = set()
+    tests: dict[str, int] = {}
+    lines: dict[str, list[int]] = {}
+    shared: set[int] = set()
+    per_test = False
+    for line, contexts in sorted(by_line.items()):
+        ran: set[int] = set()
+        for context in contexts:
+            test, bar, phase = context.rpartition("|")
+            if not bar:  # a test file's context, or none (the import)
+                if context.startswith("tests/"):
+                    files.add(context)
+                else:
+                    shared.add(line)
+                continue
+            per_test = True
+            files.add(test.split("::")[0])
+            if phase == SHARED or not test:
+                shared.add(line)
+            else:
+                ran.add(tests.setdefault(test, len(tests)))
+        if ran:
+            lines[str(line)] = sorted(ran)
+    kept = {"tests": list(tests), "lines": lines, "shared": sorted(shared)} if per_test else None
+    return sorted(f for f in files if f.startswith("tests/")), kept
+
+
 def testmap(_args) -> int:
-    """The parts' measurements combined: each module's reaching test files, in map.json."""
+    """The parts' measurements combined: each module's reaching test files, in map.json, and its
+    lines with the tests that ran each, in lines/<module>.json, with every test measured and
+    those whose path varies in lines/_known.json."""
     import coverage
 
     data_file = TESTMAP / ".coverage"
@@ -1504,15 +1732,25 @@ def testmap(_args) -> int:
     data = coverage.CoverageData(basename=str(data_file))
     data.read()
     out: dict[str, list[str]] = {}
+    folder = TESTMAP / LINES
+    shutil.rmtree(folder, ignore_errors=True)
+    known: set[str] = set()
     inside = f"/src/{PACKAGE}/"
     for f in data.measured_files():
         if inside not in f:
             continue
         rel = f"{PACKAGE}/" + f.split(inside, 1)[1]
-        reach = set().union(*data.contexts_by_lineno(f).values())
-        out[rel] = sorted(c for c in reach if c.startswith("tests/"))
+        out[rel], lines = module_map(data.contexts_by_lineno(f))
+        if lines is not None:
+            known.update(lines["tests"])
+            (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+            (folder / f"{rel}.json").write_text(json.dumps(lines) + "\n")
     (TESTMAP / "map.json").write_text(json.dumps(dict(sorted(out.items())), indent=1) + "\n")
-    print(f"{TESTMAP / 'map.json'}: {len(out)} modules")
+    if known:
+        varies = {x for p in TESTMAP.glob("varies-*.txt") for x in p.read_text().split("\n") if x}
+        kept = {"known": sorted(known), "varies": sorted(varies)}
+        (folder / "_known.json").write_text(json.dumps(kept) + "\n")
+    print(f"{TESTMAP / 'map.json'}: {len(out)} modules; {len(known)} tests by line")
     return 0
 
 
@@ -1772,25 +2010,214 @@ def function_of(name: str) -> str:
     return ".".join(key[1:].split("ǁ")[1:]) if key.startswith("xǁ") else key[2:]
 
 
-def line_of(text: str, function: str, diff: list[str]) -> int | None:
-    """The line of a module where a change's first removed line is: where its unchanged and
-    removed lines are found in its function, when found there once."""
-    tree = ast.parse(text)
+@functools.lru_cache(maxsize=8)
+def parsed(text: str) -> ast.Module:
+    return ast.parse(text)
+
+
+def function_node(text: str, function: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """A function of a module, by its name (`Span.holds` for a method)."""
     *owner, fn = function.split(".")
-    body = tree.body
+    body = parsed(text).body
     for cls in owner:
         body = next((n.body for n in body if isinstance(n, ast.ClassDef) and n.name == cls), [])
-    node = next((n for n in body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
+    return next((n for n in body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
                  and n.name == fn), None)  # fmt: skip
+
+
+def removed_lines(text: str, function: str, diff: list[str]) -> list[int] | None:
+    """The lines of a module a change removes: where its unchanged and removed lines are found
+    in its function, when found there once."""
+    node = function_node(text, function)
     old = [x for x in diff if x[:1] in (" ", "-")]
-    first = next((i for i, x in enumerate(old) if x[:1] == "-"), None)
-    if node is None or first is None:
+    gone = [i for i, x in enumerate(old) if x[:1] == "-"]
+    if node is None or not gone:
         return None
     start = (node.decorator_list[0].lineno if node.decorator_list else node.lineno) - 1
     lines = [x.strip() for x in text.splitlines()[start : node.end_lineno]]
     want = [x[1:].strip() for x in old]  # mutmut prints a method's code dedented
     at = [i for i in range(len(lines) - len(want) + 1) if lines[i : i + len(want)] == want]
-    return start + at[0] + first + 1 if len(at) == 1 else None
+    return [start + at[0] + i + 1 for i in gone] if len(at) == 1 else None
+
+
+def line_of(text: str, function: str, diff: list[str]) -> int | None:
+    """The line of a module where a change's first removed line is (`removed_lines`)."""
+    found = removed_lines(text, function, diff)
+    return found[0] if found else None
+
+
+# ---- a change's tests, by its lines ------------------------------------------------------------
+# The test map's run measures each test's setup, call and teardown in a context of its own
+# (plugins/mutation_testmap.py), and a fixture shared between tests (any scope but a function's)
+# as shared; `testmap` keeps, beside map.json, each module's lines and the tests that ran each
+# (<testmap>/lines/<module>.json), and every test it measured (`_known.json`, with those whose
+# path varies from run to run: Hypothesis's). A run given the map writes, for each change, the
+# tests that ran the lines it changes, where its session reads them (plugins/mutation_change.py):
+# a test that never runs a changed line can't tell the change apart, so leaving it out changes no
+# outcome. Never fewer than the lines need: a test the map didn't measure, or whose path varies,
+# always runs; a change on lines run by a shared fixture or outside any test, in its function's
+# signature or decorators (run at import), in a function whose results are cached or that keeps
+# state between calls (a later test reads what an earlier one ran), or whose lines aren't found
+# keeps every test of its function.
+
+LINES = "lines"  # the test map's folder of each module's lines
+SHARED = "shared"  # the test map's phase for a fixture shared between tests
+
+
+def statement_span(body: list[ast.stmt], line: int) -> tuple[int, int] | None:
+    """The lines of the innermost statement in `body` holding `line`: a simple statement's
+    whole; a compound one's header (the lines before its body: an `if`'s test, a `with`'s
+    items), a handler's or a case's; the whole statement for a line in none of its parts (an
+    `else:`). None outside every statement."""
+    for node in body:
+        if not node.lineno <= line <= (node.end_lineno or node.lineno):
+            continue
+        handlers = getattr(node, "handlers", []) or []
+        cases = getattr(node, "cases", []) or []
+        blocks = [getattr(node, f, None) or [] for f in ("body", "orelse", "finalbody")]
+        blocks += [h.body for h in handlers] + [c.body for c in cases]
+        if not any(blocks):
+            return node.lineno, node.end_lineno or node.lineno
+        first = (node.body or [None])[0]
+        if first is not None and line < first.lineno:
+            return node.lineno, first.lineno - 1
+        for block in blocks:
+            if found := statement_span(block, line):
+                return found
+        for part in [*handlers, *cases]:
+            at = part.lineno if isinstance(part, ast.ExceptHandler) else part.pattern.lineno
+            if at <= line < part.body[0].lineno:
+                return at, part.body[0].lineno - 1
+        return node.lineno, node.end_lineno or node.lineno
+    return None
+
+
+def cached(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether a decorator keeps the function's results (`functools.cache`, `lru_cache`,
+    `cached_property`, a memo): a later test reads what an earlier one's call ran."""
+    return any(w in ast.unparse(d).lower() for d in node.decorator_list for w in ("cache", "memo"))
+
+
+def own_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """The names local to a function's own call: its parameters and the names it assigns, not
+    those only a function nested in it assigns."""
+    args = node.args
+    names = {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs,
+                             *filter(None, [args.vararg, args.kwarg])]}  # fmt: skip
+    todo: list[ast.AST] = list(node.body)
+    while todo:
+        n = todo.pop()
+        if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            names.add(n.name)
+            continue
+        if isinstance(n, ast.Lambda):
+            continue
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            names.add(n.id)
+        todo.extend(ast.iter_child_nodes(n))
+    return names
+
+
+def keeps_state(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether the function writes state that outlives its call, which a later test may read
+    without running the line that wrote it (a lazy setup, a memo): a `global`, a `nonlocal` of
+    a name not its own (a function nested in it sharing its call's locals is not), or an item
+    or attribute stored on a name that is neither a parameter nor its own local."""
+    names = own_names(node)
+    names |= {n.id for n in ast.walk(node) if isinstance(n, ast.Name)
+              and isinstance(n.ctx, ast.Store)}  # fmt: skip
+    for n in ast.walk(node):
+        if isinstance(n, ast.Global):
+            return True
+        if isinstance(n, ast.Nonlocal) and not set(n.names) <= own_names(node):
+            return True
+        if isinstance(n, ast.Subscript | ast.Attribute) and isinstance(n.ctx, ast.Store | ast.Del):
+            root = n.value
+            while isinstance(root, ast.Subscript | ast.Attribute | ast.Call):
+                root = root.func if isinstance(root, ast.Call) else root.value
+            if not (isinstance(root, ast.Name) and root.id in names):
+                return True
+    return False
+
+
+def changed_span(text: str, function: str, diff: list[str]) -> set[int] | None:
+    """The lines whose runs a change can be told apart by: each statement it changes, whole
+    (`statement_span`). None where every test of its function must run: its lines not found,
+    a cached function or one that keeps state between calls, or a change in its signature or
+    decorators, which run at import."""
+    removed = removed_lines(text, function, diff)
+    node = function_node(text, function)
+    if not removed or node is None or cached(node) or keeps_state(node):
+        return None
+    top = node.decorator_list[0].lineno if node.decorator_list else node.lineno
+    if any(top <= x < node.body[0].lineno for x in removed):
+        return None
+    span: set[int] = set()
+    for x in removed:
+        found = statement_span(node.body, x)
+        if found is None:
+            return None
+        span.update(range(found[0], found[1] + 1))
+    return span
+
+
+@functools.lru_cache(maxsize=64)
+def module_lines(folder: Path, module: str) -> dict | None:
+    """A module's lines in the test map (`testmap`): {"tests": [id], "lines": {line: [index]},
+    "shared": [line]}; None when the map has none."""
+    try:
+        got = json.loads((folder / f"{module}.json").read_text())
+    except (OSError, ValueError):
+        return None
+    got["shared"] = set(got.get("shared", []))
+    return got
+
+
+def tests_by_lines(text: str, function: str, diff: list[str], mapped: dict) -> set[str] | None:
+    """The tests that ran a change's lines (`changed_span`), by the map's lines of its module;
+    None where every test of its function must run (`changed_span`, or a line run by a shared
+    fixture or outside any test)."""
+    span = changed_span(text, function, diff)
+    if span is None or span & mapped["shared"]:
+        return None
+    lines, tests = mapped["lines"], mapped["tests"]
+    return {tests[i] for x in sorted(span) for i in lines.get(str(x), [])}
+
+
+def lay_in_lines(args, tests: list[str], deselect: list[str]) -> None:
+    """With a test map that has its lines (`--map`, <map's folder>/lines), each change's tests by
+    its lines, where its session reads them (`MUTATION_LINES`): <WORK>/lines/<change>.json,
+    {"keep": [test]}, and the map's `_known.json`. A change with no file keeps every test of
+    its function. The changes' diffs are made as mutmut makes them, in the tree."""
+    args.lines = None
+    folder = Path(args.map).resolve().parent / LINES if args.map else None
+    out = WORK / LINES
+    shutil.rmtree(out, ignore_errors=True)
+    if folder is None or not (folder / "_known.json").exists():
+        return
+    known = json.loads((folder / "_known.json").read_text())
+    configure(args.modules, tests, deselect)
+    lay_out_mutants(args.modules)
+    picked = chosen(args)
+    names = {n: rel for rel, keys in codes(MUTANTS).items() for n in keys
+             if not picked or any(n == p or fnmatch.fnmatch(n, p) for p in picked)}  # fmt: skip
+    diffs = shown(names)
+    out.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(folder / "_known.json", out / "_known.json")
+    said: Counter = Counter()
+    module_lines.cache_clear()
+    for name, rel in sorted(names.items()):
+        mapped = module_lines(folder, rel.removeprefix("src/"))
+        text = (RUN_DIR / rel).read_text()
+        keep = None if mapped is None else tests_by_lines(
+            text, function_of(name), hunk(diffs.get(name, "")), mapped)  # fmt: skip
+        if keep is None:
+            said["every test of its function"] += 1
+            continue
+        said["the tests of its lines" if keep else "no test runs its lines"] += 1
+        (out / f"{name}.json").write_text(json.dumps({"keep": sorted({*keep, *known["varies"]})}))
+    args.lines = out
+    print("tests by line: " + ", ".join(f"{n} {what}" for what, n in sorted(said.items())))
 
 
 def survivor_entries(
@@ -2139,6 +2566,19 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--catchers", nargs="*",
                    help="more catchers to order the tests by: an area's file, or a job's "
                         "catchers.jsonl")  # fmt: skip
+    r.add_argument("--stats",
+                   help="a stats stage's merged stats (stats-merge's folder): mutmut loads them "
+                        "and skips its clean run, when they are of this commit")  # fmt: skip
+    s = sub.add_parser("stats", help="one part of a run's stats, every module mutated")
+    s.add_argument("--part", required=True, help="k/n: the k-th of n parts")
+    s.add_argument("--out", required=True, help="where part-<k>.json and its meta are kept")
+    s.add_argument("--workers", type=int, default=os.cpu_count() or 4,
+                   help="processes making the changes")  # fmt: skip
+    s.add_argument("--limit", type=float, default=LIMIT_GB, help="stop past this many GB")
+    s.add_argument("--worker-limit", type=float, default=WORKER_GB, help=argparse.SUPPRESS)
+    sm = sub.add_parser("stats-merge", help="the stats parts as one, for the jobs")
+    sm.add_argument("dir", help="the parts' folder (stats --out)")
+    sm.add_argument("--out", required=True, help="where the merged stats and stats.json go")
     pf = sub.add_parser("preflight", help="collect every test file a job may use in mutants/")
     pf.add_argument("modules", nargs="*", help="with these modules' changes made (none by default)")
     sub.add_parser("summary", help="the last run's outcomes and survivors")
@@ -2198,6 +2638,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {"run": run, "preflight": preflight, "summary": summary, "check": check,
+            "stats": stats, "stats-merge": stats_merge,
             "record": record, "testrun": testrun, "testmap": testmap, "plan": plan,
             "export": export, "gather": gather, "baseline": baseline, "stale": stale}  # fmt: skip
 

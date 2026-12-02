@@ -2,10 +2,15 @@
 alone (`MUTANT_UNDER_TEST` names a change), where mutmut passes the tests that reach the changed
 function as an unordered set and stops at the first failure (`-x`).
 
+- **Tests by line**: with `$MUTATION_LINES` (a folder mutate.py lays in), a change with a file
+    there, `<change>.json` {"keep": [test, ...]}, runs only those of its tests and any test the
+    test map didn't measure (`_known.json`'s "known"): a test that never runs a changed line can't
+    tell the change apart. None left, the session runs no test (pytest's 5, "no tests"). A change
+    with no file, or anything unreadable, keeps every test mutmut gave it.
 - **Order**: first the tests that caught another change of the same function (`$MUTATION_CATCHERS`,
     JSON {function: [test, ...]}, the one that caught most first), then the rest fastest first, by
-    mutmut's own per-test times (its stats). Only the order changes, never the set or `-x`, so no
-    outcome does; a killed change reaches its failing test sooner.
+    mutmut's own per-test times (its stats). The order changes no outcome (`-x` stays); a killed
+    change reaches its failing test sooner.
 - **Catchers**: a caught change's first failing test, one JSON line {"function", "change", "test"}
     appended to `$MUTATION_CAUGHT`, for the next runs' order.
 - **Cap**: a session still running after `$MUTATION_CAP` seconds, or 3 times its tests' measured
@@ -65,6 +70,28 @@ def catchers(function: str) -> list[str]:
         return []
 
 
+def by_line(name: str) -> tuple[set[str], set[str]] | None:
+    """The tests a change keeps by its lines, and the tests the map measured; None to keep every
+    one (no folder, no file for the change, or one that can't be read)."""
+    folder = os.environ.get("MUTATION_LINES")
+    if not folder:
+        return None
+    try:
+        keep = json.loads((Path(folder) / f"{name}.json").read_text())["keep"]
+        known = json.loads((Path(folder) / "_known.json").read_text())["known"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return set(keep), set(known)
+
+
+def deselected(items: list, kept: tuple[set[str], set[str]] | None) -> list:
+    """Of a change's tests, those its lines leave out: measured by the map, and not kept."""
+    if kept is None:
+        return []
+    keep, known = kept
+    return [item for item in items if item.nodeid in known and item.nodeid not in keep]
+
+
 def order(first: list[str], took: dict[str, float]):
     """The sort key of a test's id: those in `first` first, in its order, then the rest fastest
     first (an unknown time last); a stable sort keeps ties in their own order."""
@@ -109,6 +136,11 @@ def pytest_collection_modifyitems(session, config, items) -> None:
     name = change()
     if not name:
         return
+    out = deselected(items, by_line(name))
+    if out:
+        gone = {id(item) for item in out}
+        items[:] = [item for item in items if id(item) not in gone]
+        config.hook.pytest_deselected(items=out)
     took = durations()
     key = order(catchers(function_of(name)), took)
     items.sort(key=lambda item: key(item.nodeid))
