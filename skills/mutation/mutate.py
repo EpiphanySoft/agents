@@ -543,12 +543,16 @@ def uncollected(tests: list[str], modules: list[str]) -> tuple[dict[str, str], d
     return dropped, on_tree
 
 
-def failing_in_mutants(tests: list[str], deselect: list[str], seen: dict) -> dict[str, str]:
+def failing_in_mutants(
+    tests: list[str], deselect: list[str], seen: dict, env: dict[str, str] | None = None
+) -> dict[str, str]:
     """The tests that fail in mutants/, run in the mode mutmut's session that failed ran them
-    (`seen`, as `mutation_report` wrote it), going on past a failure so every one is found; with
-    the one mutmut saw."""
+    (`seen`, as `mutation_report` wrote it) and with its `env` (a stats part's, which keeps its
+    part of the tests), going on past a failure so every one is found; with the one mutmut
+    saw."""
     args = [*TEST_ARGS, *tests, *pytest_args(deselect)]
-    found = reported("tests", args, MUTANTS, tree_python(), mutants_env(seen["mode"]))
+    found = reported("tests", args, MUTANTS, tree_python(),
+                     {**mutants_env(seen["mode"]), **(env or {})})  # fmt: skip
     return {**seen["failed"], **found}
 
 
@@ -852,7 +856,7 @@ def rounds(args, modules: list[str], tests: list[str], deselect: list[str]):
         # fails in mutants/ is found, and each run once on the checkout's tree.
         what = "stats" if seen["mode"] == "stats" else "clean run"
         print(f"a test failed in mutmut's {what}: finding every test that fails in mutants/")
-        found = failing_in_mutants(tests, deselect, seen)
+        found = failing_in_mutants(tests, deselect, seen, getattr(args, "env", {}))
         real = failing_on_tree(sorted(found))
         if real:
             print(said_failing(real, ran=True) + "stopped: fix these first", end="")

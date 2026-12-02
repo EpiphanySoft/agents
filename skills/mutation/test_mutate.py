@@ -2551,3 +2551,34 @@ def test_a_run_given_a_map_with_lines_writes_each_changes_tests_where_its_sessio
     args.map = None
     mutate.lay_in_lines(args, ["tests/test_money.py"], [])
     assert args.lines is None and not (mutate.WORK / "lines").exists()
+
+
+def test_a_stats_part_drops_a_test_that_fails_in_mutants_alone_searching_only_its_part(
+    failing, stand_ins, monkeypatch, capsys
+):
+    """A test that fails in a stats part's session is found as a run finds it, every test of the
+    part run on past a failure, with the part's variable set (the project's tests keep their part,
+    not all of them); dropped, it is named in the part's drops and the part goes on."""
+    tests = failing / "app" / "tests"
+    (tests / "test_clean_only.py").unlink()
+    (tests / "test_wrong.py").unlink()
+    commit(failing)
+    write(failing / "mutation.toml", CONFIG + '\n[ci]\npart_env = "FAKE_PART"\n')
+    mutate.setup(failing / "mutation.toml")
+    searched = []
+    real = mutate.reported
+
+    def seen(what, args, cwd, python, env):
+        searched.append((what, cwd, env.get("FAKE_PART")))
+        return real(what, args, cwd, python, env)
+
+    monkeypatch.setattr(mutate, "reported", seen)
+    out = failing / "parts"
+    got = mutate.main(["stats", "--part", "1/2", "--out", str(out), "--worker-limit", "-1"])
+    said = capsys.readouterr().out
+    assert got == 0, said
+    test = "tests/test_mutants_only.py::test_beside"
+    assert f"dropped {test}: it fails in mutants/ and passes on the tree" in said
+    assert ("tests", mutate.MUTANTS, "1/2") in searched, "the search keeps the part's tests"
+    meta = json.loads((out / "part-1.meta.json").read_text())
+    assert list(meta["failing"]) == [test] and meta["uncollected"] == {}
