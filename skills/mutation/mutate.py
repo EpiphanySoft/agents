@@ -4,6 +4,7 @@ config (mutation-config.schema.json beside this script; SKILL.md, *Scripts*):
 
     mutate.py [--config mutation.toml] run <module>... [--tests FILE...] [--workers N]
                                            [--only NAME...] [--only-file FILE] [--map MAP]
+                                           [--catchers FILE...]
     mutate.py preflight [<module>...]
     mutate.py summary
     mutate.py check <change> <test file>
@@ -30,7 +31,13 @@ limit, measured as PSS, since mutmut's workers rename themselves `mutmut: <chang
 past its own limit is stopped and its change counted killed. When mutmut's fork server, which
 runs the changes, crashes, the changes it had in flight are set aside as crashed, never run
 again, and mutmut resumes in the same mutants/ without them, at most `CRASH_ROUNDS` times; a
-crash before any change ran (its stats, its clean run) stops the run. At the end, and with
+crash before any change ran (its stats, its clean run) stops the run. Each change's session
+(plugins/mutation_change.py) runs first the tests that caught other changes of its function (the
+catchers of its modules' areas in the records, and any `--catchers` names), then the rest
+fastest first by mutmut's stats: only the order, never the tests or mutmut's `-x`, so no outcome
+changes. It records its own first failing test for later runs, and a session still running past
+the config's `change_minutes` (or 3 times its tests' measured time if longer) is stopped with
+`CAPPED`, counted not run; a run of one change by name has no cap. At the end, and with
 `summary`, it prints the outcomes by file, the survivors by function and the crashed changes,
 and writes each survivor's change to survivors.txt.
 
@@ -53,11 +60,12 @@ importing it. `plan` packs each area's modules into jobs of about `--size` code 
 those whose settled run is current; with `--parallel N` it makes their changes as mutmut does (no
 test run) and splits a job of more than its share into jobs that each run some (`loans-1.r0-1`);
 with `--rest <run>...`, instead, jobs for the changes those runs left unrun, split by mutmut's
-estimates; with `--changed <commit>`, the changes on the lines written since it. `export` keeps a
-job's outcomes, survivors, drops, crashed changes and log for its artifact; `gather` downloads
-runs' artifacts and records each area's first run as `baseline-<area>`, with its survivors and
-crashed changes; `baseline` runs the whole loop, round after round; `stale` names the modules
-changed since their latest record.
+estimates, and each change stopped past its cap in a job of its own; with `--changed <commit>`,
+the changes on the lines written since it. `export` keeps a job's outcomes, survivors, drops,
+crashed changes, catchers and log for its artifact; `gather` downloads runs' artifacts and
+records each area's first run as `baseline-<area>`, with its survivors and crashed changes, and
+merges the jobs' catchers into <records>/catchers/<area>.json; `baseline` runs the whole loop,
+round after round; `stale` names the modules changed since their latest record.
 
 Exit status: 0 done; 1 a run stopped (a real failure, the memory limit, nothing to run) or a
 check failed; 2 a bad config or arguments.
@@ -90,20 +98,25 @@ OUT_OF_MEMORY = -signal.SIGUSR1  # mutmut records a worker stopped so with this 
 # A change in flight when mutmut's fork server crashed, given this exit code by the run so that
 # mutmut, resumed, counts it done: no process ends with it (0 to 255, or a signal's negative).
 CRASHED = 1000
+# A change whose session passed its cap (plugins/mutation_change.py) ends with this code: not
+# run, for a later round that runs it alone, uncapped. Never a timeout, which counts as caught.
+CAPPED = 38
 OUTCOME = {1: "killed", 3: "killed", OUT_OF_MEMORY: "killed", 0: "survived", 5: "no tests",
            33: "no tests", 34: "skipped",
            36: "timeout", 24: "timeout", -24: "timeout", 152: "timeout", 255: "timeout",
-           37: "type check", CRASHED: "crashed", None: "not run"}  # fmt: skip
+           37: "type check", CRASHED: "crashed", CAPPED: "not run", None: "not run"}  # fmt: skip
 # A record's outcomes, in this order; "suspicious" and the rest count as not run.
 COUNTED = ("killed", "timeout", "survived", "no tests", "crashed", "not run")
 
 # Each change's tests run in one process, and a test's temporary folder goes when it passes:
 # pytest keeps every test's folder of its last three sessions, and all of a session a timeout
 # stopped, and a change runs a session of its own, which can fill a CI runner's disk. Each
-# change's worker names itself for the memory watch (plugins/mutation_worker_name.py), and a
-# session that runs the code unchanged says what failed in it (plugins/mutation_report.py).
+# change's worker names itself for the memory watch (plugins/mutation_worker_name.py), a session
+# that runs the code unchanged says what failed in it (plugins/mutation_report.py), and a change's
+# session orders its tests, records its catcher and stops past its cap (plugins/mutation_change.py).
 PYTEST_ARGS = ["-p", "no:xdist", "-p", "no:cacheprovider", "-o", "tmp_path_retention_policy=failed",
-               "-p", "mutation_worker_name", "-p", "mutation_report"]  # fmt: skip
+               "-p", "mutation_worker_name", "-p", "mutation_report",
+               "-p", "mutation_change"]  # fmt: skip
 # mutmut's stats run every test of the job in one session stopped at its first error, so the
 # files are collected in mutants/ first, as the stats collect them, going on past an error.
 COLLECT_ARGS = ["--collect-only", "-q", "--rootdir=.", "--tb=native"]
@@ -132,6 +145,7 @@ UNFIT: dict[str, str] = {}
 INSTALL = [["uv", "sync", "--frozen", "--group", "mutation", "--quiet"]]
 TESTRUN_ARGS: list[str] = []
 LIMIT_GB, WORKER_GB = 15.0, 3.0
+CHANGE_MINUTES = 20.0
 AREA_HOOK: str | None = None
 DEFAULT_AREA, AREA_PREFIX, AREA_GLOBS = "core", "", ["*"]
 SIZE, PARALLEL = 1000, 20
@@ -201,6 +215,7 @@ def setup(path: Path | str) -> None:
     global TESTMAP, BASELINE, IN_PLACE, UNREACHED, DROPPED, ERRORS, FAILED, STATE, PROJECT_REL
     global PACKAGE
     global REPO, WORKFLOW, EXCLUDE, SLOW, UNFIT, INSTALL, TESTRUN_ARGS, LIMIT_GB, WORKER_GB
+    global CHANGE_MINUTES
     global AREA_HOOK, DEFAULT_AREA, AREA_PREFIX, AREA_GLOBS, SIZE, PARALLEL, LEAST_PER_JOB
     global CHANGED_PER_JOB, JOB_MINUTES, REST_MINUTES, REST_WORKERS, MATRIX
     path = Path(path).resolve()
@@ -246,6 +261,7 @@ def setup(path: Path | str) -> None:
     TESTRUN_ARGS = cfg.get("testrun", [])
     LIMIT_GB = float(cfg.get("limit_gb", 15.0))
     WORKER_GB = float(cfg.get("worker_gb", 3.0))
+    CHANGE_MINUTES = float(cfg.get("change_minutes", 20.0))
     areas = cfg.get("areas", {})
     AREA_HOOK = areas.get("of")
     DEFAULT_AREA = areas.get("default", "core")
@@ -696,6 +712,21 @@ def mutmut_command(args, names: list[str] | None = None) -> list[str]:
             *only]  # fmt: skip
 
 
+def alone(args) -> bool:
+    """Whether the run chose one change by its name: a job of its own, for a change capped
+    before."""
+    picked = chosen(args)
+    return len(picked) == 1 and not any(c in picked[0] for c in "*?[")
+
+
+def change_env(args) -> dict[str, str]:
+    """What each change's session reads (plugins/mutation_change.py): its cap in seconds (none,
+    "0", for a change run alone), the catchers laid in, and where it records its own."""
+    cap = 0 if alone(args) else round(CHANGE_MINUTES * 60)
+    return {"MUTATION_CAP": str(cap), "MUTATION_CATCHERS": str(WORK / "catchers.json"),
+            "MUTATION_CAUGHT": str(MUTANTS / "catchers.jsonl")}  # fmt: skip
+
+
 def run_mutmut(args, resume: bool = False, names: list[str] | None = None) -> tuple[int, bool]:
     """The tree's mutmut from a fresh mutants/ (its map of the tests as they are), its memory
     watched: its exit code, and whether it was stopped past the limit. What failed in its stats
@@ -704,7 +735,7 @@ def run_mutmut(args, resume: bool = False, names: list[str] | None = None) -> tu
     if not resume:
         shutil.rmtree(MUTANTS, ignore_errors=True)
     FAILED.unlink(missing_ok=True)
-    env = with_plugins({**os.environ, "MUTATION_FAILED": str(FAILED)})
+    env = with_plugins({**os.environ, "MUTATION_FAILED": str(FAILED), **change_env(args)})
     log = (WORK / "mutmut.log").open("a" if resume else "w")
     if resume:
         log.write(f"\n{RESUMED}\n")
@@ -772,6 +803,7 @@ def run(args) -> int:
         return 0
     refuse_dirty(under_test(args.modules, tests))
     make_tree()
+    lay_in_catchers(args.modules, args.catchers or [])
     deselect = unfit_ids()
     configure(args.modules, tests, deselect)
     dropped, failing = uncollected(tests, [])
@@ -1146,15 +1178,22 @@ def contents(dirs: list[Path]) -> tuple[dict[str, str], list[str]]:
 
 def merged(dirs: list[Path]) -> dict[str, dict[str, int | None]]:
     """The exit codes of runs `export` kept, change by change: a later run's outcome over an
-    earlier one's, and an outcome over none (a job finishing what another left unrun mutates
-    the same modules, and runs only those changes)."""
+    earlier one's, and an outcome over none or capped (a job finishing what another left unrun
+    mutates the same modules, and runs only those changes)."""
     out: dict[str, dict[str, int | None]] = defaultdict(dict)
     for d in dirs:
         for rel, keys in codes(d / "src").items():
             for name, code in keys.items():
-                if code is not None or name not in out[rel]:
+                if unrun_rank(code) >= unrun_rank(out[rel].get(name, None)):
                     out[rel][name] = code
     return dict(out)
+
+
+def unrun_rank(code: int | None) -> int:
+    """How far a change's exit code got: none (0), capped (1, its session past its cap: run
+    again alone), an outcome (2). A later run's stands over an earlier one's of the same or
+    less."""
+    return 0 if code is None else 1 if code == CAPPED else 2
 
 
 def outcomes_of(dirs: list[Path]) -> tuple[dict[str, Counter], list[str]]:
@@ -1504,7 +1543,7 @@ def export(args) -> int:
             write_survivors(out / "survivors.txt", survivors, src_of(src))
         except (OSError, subprocess.CalledProcessError, ValueError):
             (out / "survivors.txt").write_text("".join(f"# {n}\n" for n in survivors))
-    for kept in (WORK / "mutmut.log", DROPPED, ERRORS):
+    for kept in (WORK / "mutmut.log", DROPPED, ERRORS, MUTANTS / "catchers.jsonl"):
         if kept.exists():
             shutil.copy2(kept, out / kept.name)
     job = {"name": args.name, "area": args.area, "modules": args.modules}
@@ -1516,6 +1555,72 @@ def export(args) -> int:
     changes = sum(sum(c.values()) for c in by_file.values())
     print(f"{out}: {changes} changes, {len(survivors)} survivors")
     return 0
+
+
+# ---- catchers ----------------------------------------------------------------------------------
+# A caught change's first failing test (its catcher) is recorded by its session
+# (plugins/mutation_change.py) in mutants/catchers.jsonl, a line {"function", "change", "test"};
+# `export` keeps the file, `gather` merges the runs' into <records>/catchers/<area>.json,
+# {function: {change: test}}, and a run lays its areas' into its tree as each function's tests
+# ranked, so a change's session runs first the tests that caught its function's other changes.
+# Only the order of a change's tests follows from them, never which tests run or an outcome.
+
+
+def catcher_rows(path: Path) -> dict[str, dict[str, str]]:
+    """A catchers file as {function: {change: test}}: an area's, or a job's lines."""
+    try:
+        text = path.read_text()
+    except OSError:
+        return {}
+    if path.suffix != ".jsonl":
+        try:
+            return json.loads(text)
+        except ValueError:  # only an order follows from it: a broken file orders nothing
+            return {}
+    out: dict[str, dict[str, str]] = defaultdict(dict)
+    for line in text.splitlines():
+        with contextlib.suppress(ValueError, KeyError, TypeError):
+            row = json.loads(line)
+            out[row["function"]][row["change"]] = row["test"]
+    return dict(out)
+
+
+def merge_catchers(into: dict[str, dict[str, str]], more: dict[str, dict[str, str]]) -> None:
+    """`more`'s catchers added to `into`'s, a change's in `more` over its in `into`."""
+    for function, by_change in more.items():
+        into.setdefault(function, {}).update(by_change)
+
+
+def area_catchers(area: str) -> Path:
+    return RECORDS / "catchers" / f"{slug(area)}.json"
+
+
+def keep_catchers(area: str, dirs: list[Path]) -> None:
+    """The jobs' catchers merged into the area's file, a later job's over an earlier one's."""
+    path = area_catchers(area)
+    kept = catcher_rows(path)
+    for d in dirs:
+        merge_catchers(kept, catcher_rows(d / "catchers.jsonl"))
+    if kept:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tidy = {f: dict(sorted(c.items())) for f, c in sorted(kept.items())}
+        path.write_text(json.dumps(tidy, indent=1) + "\n")
+
+
+def lay_in_catchers(modules: list[str], more: list[str]) -> None:
+    """The catchers of the modules' areas, and those given, as each function's tests ranked by
+    the changes they caught (the most first, ties by name), where the sessions read them."""
+    rows: dict[str, dict[str, str]] = {}
+    for area in sorted({area_of(m) for m in modules}):
+        merge_catchers(rows, catcher_rows(area_catchers(area)))
+    for path in more:
+        merge_catchers(rows, catcher_rows(Path(path)))
+    ranked = {}
+    for function, by_change in sorted(rows.items()):
+        caught = Counter(by_change.values())
+        ranked[function] = sorted(caught, key=lambda t: (-caught[t], t))
+    WORK.mkdir(parents=True, exist_ok=True)
+    (WORK / "catchers.json").write_text(json.dumps(ranked) + "\n")
 
 
 # A job's changes left unrun are run by later jobs, each given as many as its time allows by
@@ -1560,8 +1665,9 @@ def slowest(dirs: list[Path]) -> float:
 
 
 def rest_jobs(jobs: dict[str, Path]) -> tuple[list[dict], dict[str, list[str]]]:
-    """Jobs for the changes the runs left unrun, each baseline job's split by its estimates,
-    and each new job's changes."""
+    """Jobs for the changes the runs left unrun, each baseline job's split by its estimates, a
+    change stopped past its cap in a job of its own (uncapped there), and each new job's
+    changes."""
     by_source: dict[str, list[tuple[str, Path]]] = defaultdict(list)
     for name, d in jobs.items():
         by_source[source_of(name)].append((name, d))
@@ -1575,17 +1681,12 @@ def rest_jobs(jobs: dict[str, Path]) -> tuple[list[dict], dict[str, list[str]]]:
         if ran_nothing(dirs):  # its setup failed: run again by name once the cause is fixed
             print(f"{source} ran nothing: run it again by name", file=sys.stderr)
             continue
-        unrun = sorted(n for keys in merged(dirs).values() for n, c in keys.items() if c is None)
-        if not unrun:
-            continue
-        worst = slowest(dirs)
-        each = int(2 * REST_MINUTES * 60 * REST_WORKERS / worst) if worst else len(unrun)
-        each = min(each, int(pace(named) * REST_MINUTES / JOB_MINUTES / 2))
-        parts = max(1, -(-len(unrun) // max(1, each)))
+        codes_now = [(n, c) for keys in merged(dirs).values() for n, c in keys.items()]
+        unrun = sorted(n for n, c in codes_now if c is None)
+        capped = sorted(n for n, c in codes_now if c == CAPPED)
         r = max(round_of(n) for n, _ in named) + 1
-        for k in range(parts):
-            these = unrun[k::parts]  # dealt out, so one function's changes are spread
-            name = f"{source}.r{r}-{k + 1}"
+        for k, these in enumerate(split_unrun(named, unrun) + [[n] for n in capped], 1):
+            name = f"{source}.r{r}-{k}"
             names[name] = these
             out.append({"name": name, "area": first["area"], "lines": 0,
                         "size": f"{len(these)} changes", "modules": first["modules"],
@@ -1595,6 +1696,19 @@ def rest_jobs(jobs: dict[str, Path]) -> tuple[list[dict], dict[str, list[str]]]:
         out = out[:MATRIX]
         names = {j["name"]: names[j["name"]] for j in out}
     return out, names
+
+
+def split_unrun(named: list[tuple[str, Path]], unrun: list[str]) -> list[list[str]]:
+    """A baseline job's changes left without an outcome, split into jobs by its estimates and
+    pace, dealt out so one function's changes are spread."""
+    if not unrun:
+        return []
+    dirs = [d for _, d in named]
+    worst = slowest(dirs)
+    each = int(2 * REST_MINUTES * 60 * REST_WORKERS / worst) if worst else len(unrun)
+    each = min(each, int(pace(named) * REST_MINUTES / JOB_MINUTES / 2))
+    parts = max(1, -(-len(unrun) // max(1, each)))
+    return [unrun[k::parts] for k in range(parts)]
 
 
 # ---- gathering CI runs -------------------------------------------------------------------------
@@ -1768,6 +1882,7 @@ def gather(args) -> int:
             differ += mixed
             continue
         kept.append((area, dirs, content))
+        keep_catchers(area, dirs)
         if not args.no_record:
             name = f"baseline-{slug(area)}"
             path = RECORDS / f"{name}.json"
@@ -1883,7 +1998,7 @@ def unrun_after(runs: list[str]) -> tuple[list[str], int]:
             by_source.setdefault(source_of(name), []).append(d)
     empty = sorted(s for s, ds in by_source.items() if ran_nothing(ds))
     left = sum(
-        c is None
+        c is None or c == CAPPED
         for s, ds in by_source.items()
         if s not in empty
         for keys in merged(ds).values()
@@ -2021,6 +2136,9 @@ def parser() -> argparse.ArgumentParser:
                    help="stop a change's worker past this many GB of its own; the change is "
                         "killed")  # fmt: skip
     r.add_argument("--map", help="a test map (testmap's map.json): its tests are added")
+    r.add_argument("--catchers", nargs="*",
+                   help="more catchers to order the tests by: an area's file, or a job's "
+                        "catchers.jsonl")  # fmt: skip
     pf = sub.add_parser("preflight", help="collect every test file a job may use in mutants/")
     pf.add_argument("modules", nargs="*", help="with these modules' changes made (none by default)")
     sub.add_parser("summary", help="the last run's outcomes and survivors")
@@ -2066,7 +2184,7 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("run", nargs="+",
                    help="the workflow's run ids, the earliest first (owner/repo:id for a "
                         "fork's)")  # fmt: skip
-    g.add_argument("--no-record", action="store_true", help="survivors only")
+    g.add_argument("--no-record", action="store_true", help="survivors and catchers only")
     b = sub.add_parser("baseline", help="the CI baseline's runs, round after round, recorded")
     b.add_argument("--repo", default=REPO, help="where the workflow runs")
     b.add_argument("--ref", default="main", help="the branch it runs")

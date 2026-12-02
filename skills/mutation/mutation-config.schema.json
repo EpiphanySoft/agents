@@ -39,7 +39,7 @@
     "records": {
       "type": "string",
       "minLength": 1,
-      "description": "The committed records' folder: <name>.json per area and survivors/<area>.json."
+      "description": "The committed records' folder: <name>.json per area, survivors/<area>.json and catchers/<area>.json."
     },
     "repo": {
       "type": "string",
@@ -104,6 +104,11 @@
     "worker_gb": {
       "type": "number",
       "description": "Optional, 3 when left out: run's default --worker-limit, the GB of its own past which a change's worker is stopped and the change counted killed."
+    },
+    "change_minutes": {
+      "type": "number",
+      "minimum": 1,
+      "description": "Optional, 20 when left out: the minutes a change's tests may run before its session is stopped and the change counted not run, for a later round that runs it alone, uncapped; 3 times its tests' measured time (mutmut's stats) when that is longer."
     },
     "areas": {
       "type": "object",

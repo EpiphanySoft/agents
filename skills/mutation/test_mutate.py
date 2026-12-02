@@ -179,14 +179,14 @@ def test_a_project_at_or_above_the_root_is_refused(proj):
 
 def test_outcomes_are_counted_by_file_and_the_odd_ones_count_as_not_run(tmp_path):
     # killed (1), survived (0), no tests (33), timeout (36), not run (None), suspicious (99),
-    # crashed (set aside by the run)
-    meta(tmp_path, "pkg/taxes/dates.py", [1, 1, 0, 33, 36, None, 99, mutate.CRASHED])
+    # crashed (set aside by the run), capped (not run, for a later round)
+    meta(tmp_path, "pkg/taxes/dates.py", [1, 1, 0, 33, 36, None, 99, mutate.CRASHED, mutate.CAPPED])
     meta(tmp_path, "pkg/money.py", [3])
     by_file, _, survivors = mutate.outcomes(tmp_path)
     assert survivors == ["pkg.taxes.dates.py.x_f__mutmut_3"]
     c = mutate.counts(by_file)
     assert {k: c[k] for k in mutate.COUNTED} == {
-        "killed": 3, "timeout": 1, "survived": 1, "no tests": 1, "crashed": 1, "not run": 2,
+        "killed": 3, "timeout": 1, "survived": 1, "no tests": 1, "crashed": 1, "not run": 3,
     }  # fmt: skip
     assert c["files"]["pkg/money.py"] == {
         "killed": 1, "timeout": 0, "survived": 0, "no tests": 0, "crashed": 0, "not run": 0,
@@ -1200,7 +1200,7 @@ def test_mutmuts_tests_run_in_one_process_and_drop_a_passing_tests_folder(proj):
     assert got["only_mutate"] == ["src/pkg/money.py"]
     assert got["pytest_add_cli_args"] == [
         "-p", "no:xdist", "-p", "no:cacheprovider", "-o", "tmp_path_retention_policy=failed",
-        "-p", "mutation_worker_name", "-p", "mutation_report",
+        "-p", "mutation_worker_name", "-p", "mutation_report", "-p", "mutation_change",
         "--deselect", "tests/test_a.py::test_b",
     ]  # fmt: skip
     assert got["process_isolation"] == "forkserver"
@@ -1877,3 +1877,146 @@ def test_gather_and_record_name_each_crashed_change_and_count_it_not_run(proj, t
     meta(mutate.MUTANTS / "src", "pkg/money.py", [1, 1])
     assert mutate.record(args(name="core", first=False, pr=7, from_=None)) == 0
     assert json.loads((proj / "records" / "core.json").read_text())["crashed"] == []
+
+
+# ---- a change's session: its tests' order, its catcher, its cap -------------------------------
+
+CHANGE = "pkg.money.x_total__mutmut_2"
+T = "tests/test_t.py::test_"
+
+
+def _session(tmp_path, tests, change, *args, stats=None, **env):
+    """A pytest session with `mutation_change`, as mutmut runs a change's: in mutants/, its
+    tests named, `MUTANT_UNDER_TEST` set; mutmut's per-test times from its stats file there."""
+    d = tmp_path / "mutants"
+    write(d / "tests" / "test_t.py", tests)
+    if stats is not None:
+        write(d / "mutmut-stats.json", json.dumps({"duration_by_test": stats}))
+    env = {**os.environ, "MUTANT_UNDER_TEST": change, "PYTHONPATH": str(mutate.PLUGINS), **env}
+    cmd = [sys.executable, "-m", "pytest", "--rootdir=.", "-q", "-p", "no:randomly",
+           "-p", "no:cacheprovider", "-p", "mutation_change", *args]  # fmt: skip
+    return subprocess.run(cmd, cwd=d, env=env, capture_output=True, text=True, timeout=60)  # noqa: S603
+
+
+def _plugin():
+    sys.path.insert(0, str(mutate.PLUGINS))
+    try:
+        import mutation_change
+    finally:
+        sys.path.remove(str(mutate.PLUGINS))
+    return mutation_change
+
+
+def test_a_changes_session_runs_its_functions_catchers_first_then_the_rest_fastest_first(
+    tmp_path,
+):
+    tests = "".join(f"def test_{x}():\n    pass\n\n\n" for x in "abcde")
+    stats = {T + "a": 5.0, T + "b": 1.0, T + "c": 3.0, T + "d": 0.5}  # e: no time, last
+    known = {"pkg.money.x_total": [T + "c", T + "gone"], "pkg.money.x_again": [T + "a"]}
+    write(tmp_path / "catchers.json", json.dumps(known))
+
+    def order(change):
+        r = _session(tmp_path, tests, change, "--collect-only", stats=stats,
+                     MUTATION_CATCHERS=str(tmp_path / "catchers.json"))  # fmt: skip
+        assert r.returncode == 0, r.stdout + r.stderr
+        return [x.removeprefix(T) for x in r.stdout.splitlines() if "::" in x]
+
+    assert order(CHANGE) == ["c", "d", "b", "a", "e"]
+    assert order("pkg.money.x_other__mutmut_1") == ["d", "b", "c", "a", "e"]  # no catchers
+    assert order("stats") == ["a", "b", "c", "d", "e"]  # not a change's session: as collected
+
+
+def test_a_caught_changes_first_failing_test_is_recorded_and_nothing_else_is(tmp_path):
+    tests = ("def test_pass():\n    pass\n\n\ndef test_one():\n    assert 0\n\n\n"
+             "def test_two():\n    assert 0\n")  # fmt: skip
+    stats = {T + "pass": 0.1, T + "one": 0.2, T + "two": 0.3}
+    caught = tmp_path / "catchers.jsonl"
+    for change in (CHANGE, "pkg.money.x_again__mutmut_7", "stats", ""):
+        r = _session(tmp_path, tests, change, "-x", stats=stats, MUTATION_CAUGHT=str(caught))
+        assert r.returncode == 1, r.stdout + r.stderr
+    _session(tmp_path, "def test_pass():\n    pass\n", CHANGE, MUTATION_CAUGHT=str(caught))
+    assert [json.loads(x) for x in caught.read_text().splitlines()] == [
+        {"function": "pkg.money.x_total", "change": CHANGE, "test": T + "one"},
+        {"function": "pkg.money.x_again", "change": "pkg.money.x_again__mutmut_7",
+         "test": T + "one"},
+    ]  # fmt: skip
+
+
+def test_a_change_past_its_cap_ends_with_the_code_counted_not_run(tmp_path):
+    plugin = _plugin()
+    assert plugin.CAPPED == mutate.CAPPED and mutate.OUTCOME[mutate.CAPPED] == "not run"
+    slow = "import time\n\n\ndef test_slow():\n    time.sleep(60)\n"
+    r = _session(tmp_path, slow, CHANGE, stats={T + "slow": 0.1}, MUTATION_CAP="1")
+    assert r.returncode == mutate.CAPPED
+    # The cap is the config's, or 3 times the tests' measured time if that is longer.
+    assert (plugin.cap_for(1200, 100), plugin.cap_for(1200, 500)) == (1200, 1500)
+
+
+def test_a_runs_changes_get_the_configs_cap_and_a_change_run_alone_none(proj):
+    assert mutate.CHANGE_MINUTES == 20
+    write(proj / "mutation.toml", "change_minutes = 5\n" + CONFIG)
+    mutate.setup(proj / "mutation.toml")
+    env = mutate.change_env(argparse.Namespace(only=None, only_file=None))
+    assert env == {"MUTATION_CAP": "300", "MUTATION_CATCHERS": str(mutate.WORK / "catchers.json"),
+                   "MUTATION_CAUGHT": str(mutate.MUTANTS / "catchers.jsonl")}  # fmt: skip
+    some = argparse.Namespace(only=["pkg.money.x_total__mutmut_*"], only_file=None)
+    assert mutate.change_env(some)["MUTATION_CAP"] == "300"
+    alone = argparse.Namespace(only=[CHANGE], only_file=None)
+    assert mutate.change_env(alone)["MUTATION_CAP"] == "0"  # its own job: uncapped
+    write(proj / "mutation.toml", "change_minutes = 0\n" + CONFIG)
+    with pytest.raises(mutate.Refused, match="change_minutes: must be at least 1"):
+        mutate.setup(proj / "mutation.toml")
+
+
+def test_a_capped_change_runs_again_alone_in_a_later_round_and_never_over_an_outcome():
+    users = "pkg/auth/users.py"
+    n = [f"pkg.auth.users.py.x_f__mutmut_{i}" for i in range(5)]  # n[1] .. n[4]
+    capped = mutate.CAPPED
+    jobs = {"auth-1": _job("1", "auth-1", "auth", users, [1, capped, None, capped])}
+    assert mutate.unrun_after(["1"]) == ([], 3)
+    _, names = mutate.rest_jobs(jobs)
+    assert names == {"auth-1.r1-1": [n[3]], "auth-1.r1-2": [n[2]], "auth-1.r1-3": [n[4]]}
+    # Round 1: the change capped before is killed alone; a capped one never undoes an outcome.
+    jobs["auth-1.r1-1"] = _job("2", "auth-1.r1-1", "auth", users, [capped, None, 0, None])
+    jobs["auth-1.r1-2"] = _job("2", "auth-1.r1-2", "auth", users, [None, 1, None, None])
+    assert mutate.merged(list(jobs.values()))[users] == {
+        n[1]: 1, n[2]: 1, n[3]: 0, n[4]: capped}  # fmt: skip
+    assert mutate.rest_jobs(jobs)[1] == {"auth-1.r2-1": [n[4]]}
+
+
+def test_catchers_go_from_a_jobs_artifact_to_the_areas_record_and_into_the_next_run(
+    proj, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(mutate, "_mutmut_pids", list)
+    monkeypatch.setattr(mutate, "shown", lambda names: {n: SHOWN for n in names})
+    f, g = "pkg.money.x_total", "pkg.money.x_again"
+    t = "tests/test_money.py::test_"
+
+    def caught(*rows):
+        return "".join(json.dumps({"function": fn, "change": f"{fn}__mutmut_{i}", "test": t + x})
+                       + "\n" for fn, i, x in rows)  # fmt: skip
+
+    run = mutate.SCRATCH / "mutate-ci" / "5"
+    for job, rows in [("core-1", [(f, 1, "a"), (f, 2, "b"), (g, 1, "a")]),
+                      ("core-1.r1-1", [(f, 2, "c"), (f, 3, "c")])]:  # fmt: skip
+        meta(mutate.MUTANTS / "src", "pkg/money.py", [1, 1, 1])
+        write(mutate.MUTANTS / "catchers.jsonl", caught(*rows))
+        out = run / f"mutation-{job}"
+        assert mutate.main(["export", str(out), "--name", job, "--area", "core",
+                            "--modules", "pkg/money.py"]) == 0  # fmt: skip
+        assert (out / "catchers.jsonl").read_text() == caught(*rows)
+    write(proj / "records" / "catchers" / "core.json", json.dumps({f: {f"{f}__mutmut_9": t + "z"}}))
+    assert mutate.gather(argparse.Namespace(run=["5"], no_record=False)) == 0
+    # Merged with the area's file: a later job's catcher of a change over an earlier one's.
+    assert json.loads((proj / "records" / "catchers" / "core.json").read_text()) == {
+        f: {f"{f}__mutmut_1": t + "a", f"{f}__mutmut_2": t + "c", f"{f}__mutmut_3": t + "c",
+            f"{f}__mutmut_9": t + "z"},
+        g: {f"{g}__mutmut_1": t + "a"},
+    }  # fmt: skip
+    # A run lays in its areas' catchers, and any more it is given, each function's tests ranked
+    # by the changes they caught, the most first.
+    more = tmp_path / "more.jsonl"
+    more.write_text(caught((f, 4, "b"), (f, 5, "b")))
+    mutate.lay_in_catchers(["pkg/money.py"], [str(more)])
+    assert json.loads((mutate.WORK / "catchers.json").read_text()) == {
+        f: [t + "b", t + "c", t + "a", t + "z"], g: [t + "a"]}  # fmt: skip
