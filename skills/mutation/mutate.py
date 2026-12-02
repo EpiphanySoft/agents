@@ -2098,16 +2098,38 @@ def cached(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     return any(w in ast.unparse(d).lower() for d in node.decorator_list for w in ("cache", "memo"))
 
 
+def own_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """The names local to a function's own call: its parameters and the names it assigns, not
+    those only a function nested in it assigns."""
+    args = node.args
+    names = {a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs,
+                             *filter(None, [args.vararg, args.kwarg])]}  # fmt: skip
+    todo: list[ast.AST] = list(node.body)
+    while todo:
+        n = todo.pop()
+        if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            names.add(n.name)
+            continue
+        if isinstance(n, ast.Lambda):
+            continue
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            names.add(n.id)
+        todo.extend(ast.iter_child_nodes(n))
+    return names
+
+
 def keeps_state(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     """Whether the function writes state that outlives its call, which a later test may read
-    without running the line that wrote it (a lazy setup, a memo): a `global` or `nonlocal`, or
-    an item or attribute stored on a name that is neither a parameter nor its own local."""
-    names = {a.arg for a in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs,
-                             *filter(None, [node.args.vararg, node.args.kwarg])]}  # fmt: skip
+    without running the line that wrote it (a lazy setup, a memo): a `global`, a `nonlocal` of
+    a name not its own (a function nested in it sharing its call's locals is not), or an item
+    or attribute stored on a name that is neither a parameter nor its own local."""
+    names = own_names(node)
     names |= {n.id for n in ast.walk(node) if isinstance(n, ast.Name)
               and isinstance(n.ctx, ast.Store)}  # fmt: skip
     for n in ast.walk(node):
-        if isinstance(n, ast.Global | ast.Nonlocal):
+        if isinstance(n, ast.Global):
+            return True
+        if isinstance(n, ast.Nonlocal) and not set(n.names) <= own_names(node):
             return True
         if isinstance(n, ast.Subscript | ast.Attribute) and isinstance(n.ctx, ast.Store | ast.Del):
             root = n.value

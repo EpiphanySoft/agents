@@ -2394,6 +2394,28 @@ class Box:
     def put(self, k):
         self.k = k
         return k
+
+
+def wraps(app):
+    held = None
+    seen = []
+
+    def inner(m):
+        nonlocal held
+        held = m
+        seen.append(m)
+        return app(m)
+
+    return inner(held)
+
+
+def counter():
+    def bump():
+        nonlocal total
+        total += 1
+
+    bump()
+    return 0
 """
 
 
@@ -2408,6 +2430,10 @@ def test_a_function_that_keeps_state_between_calls_keeps_every_test():
     assert span(STATEFUL, "deep", ["-    return k", "+    return None"]) is None
     assert span(STATEFUL, "own", ["-    return seen", "+    return None"]) == {27}
     assert span(STATEFUL, "Box.put", ["-        return k", "+        return None"]) == {33}
+    # A nested function sharing the call's own locals keeps nothing past the call.
+    assert span(STATEFUL, "wraps", ["-        seen.append(m)", "+        seen.append(None)"]) == {
+        43}  # fmt: skip
+    assert span(STATEFUL, "counter", ["-    return 0", "+    return 1"]) is None, "not its own"
 
 
 def test_the_maps_lines_name_the_tests_that_ran_each_and_set_apart_shared_and_import_lines():
