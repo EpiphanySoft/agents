@@ -2089,9 +2089,7 @@ def rest_jobs(jobs: dict[str, Path]) -> tuple[list[dict], dict[str, list[str]]]:
     return out, names
 
 
-def split_unrun(
-    named: list[tuple[str, Path]], unrun: list[str], workers: int = REST_WORKERS
-) -> list[list[str]]:
+def split_unrun(named: list[tuple[str, Path]], unrun: list[str], workers: int) -> list[list[str]]:
     """A baseline job's changes left without an outcome, split into jobs of `workers` workers by
     its estimates and pace, dealt out so one function's changes are spread."""
     if not unrun:
