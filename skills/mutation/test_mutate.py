@@ -369,7 +369,7 @@ def test_the_test_runs_part_runs_the_fast_tests_with_each_files_context(
 # ---- gathering CI runs -------------------------------------------------------------------------
 
 
-def _job(run, name, area, rel, codes, estimates=None):
+def _job(run, name, area, rel, codes, estimates=None, memory=None):
     d = mutate.SCRATCH / "mutate-ci" / run / f"mutation-{name}"
     meta(d / "src", rel, codes)
     if estimates is not None:
@@ -377,8 +377,17 @@ def _job(run, name, area, rel, codes, estimates=None):
         data = json.loads(path.read_text())
         data["estimated_durations_by_key"] = estimates
         path.write_text(json.dumps(data))
-    (d / "job.json").write_text(json.dumps({"name": name, "area": area, "modules": rel}))
+    job = {"name": name, "area": area, "modules": rel}
+    (d / "job.json").write_text(json.dumps({**job, "memory": memory} if memory else job))
     return d
+
+
+def _seen(workers=4, given=0, worker_peak=1.0, stopped=False):
+    """A job's record of its workers and their memory, as `keep_memory` writes it: `given` 0 for
+    a job given every change of its modules."""
+    return {"workers": workers, "worker_gb": 3.0, "limit_gb": 12.0, "given": given,
+            "peak_gb": worker_peak * workers, "worker_peak_gb": worker_peak,
+            "stopped": stopped}  # fmt: skip
 
 
 def test_gather_records_each_areas_first_run_from_its_jobs_and_keeps_its_survivors(proj):
@@ -663,7 +672,7 @@ def test_the_changes_left_unrun_are_split_by_the_slowest_estimate_and_dealt_out(
     # 9 reached, 3 (at 8 reached, 2).
     codes = [1] * 9 + [None] * 7
     jobs = {
-        "auth-1": _job("1", "auth-1", "auth", users, codes, estimates),
+        "auth-1": _job("1", "auth-1", "auth", users, codes, estimates, _seen()),
         "core-1": _job("1", "core-1", "core", "pkg/money.py", [1, 0]),
         # Stopped before its first change: run again by name, not here.
         "keys-1": _job("1", "keys-1", "keys", "pkg/keys/files.py", [None]),
@@ -674,7 +683,7 @@ def test_the_changes_left_unrun_are_split_by_the_slowest_estimate_and_dealt_out(
     assert names["auth-1.r1-1"] == unrun[0::3]
     assert sorted(n for these in names.values() for n in these) == unrun
     assert got[0] == {"name": "auth-1.r1-1", "area": "auth", "lines": 0, "size": "3 changes",
-                      "modules": users, "only": "auth-1.r1-1.txt"}  # fmt: skip
+                      "modules": users, "only": "auth-1.r1-1.txt", "workers": 4}  # fmt: skip
     # A round left changes unrun again: the next round's jobs are numbered after it.
     jobs["auth-1.r1-2"] = _job("2", "auth-1.r1-2", "auth", users,
                                [None] * 9 + [1, 1] + [None] * 5)  # fmt: skip
@@ -682,24 +691,25 @@ def test_the_changes_left_unrun_are_split_by_the_slowest_estimate_and_dealt_out(
     assert {j["name"].rsplit("-", 1)[0] for j in again} == {"auth-1.r2"}
     assert sorted(n for these in names.values() for n in these) == unrun[2:]
     # The first run reached fewer: the jobs are smaller than the estimates allow.
-    fewer = _job("3", "auth-1", "auth", users, [1] * 8 + [None] * 8, estimates)
+    fewer = _job("3", "auth-1", "auth", users, [1] * 8 + [None] * 8, estimates, _seen())
     assert [len(x) for x in mutate.rest_jobs({"auth-1": fewer})[1].values()] == [2, 2, 2, 2]
 
 
 def test_a_later_round_is_sized_by_the_slowest_job_of_the_round_that_left_its_changes():
     money = "pkg/money.py"
     # The first run reached 30 of 50: jobs of 30 * 240 / 330 / 2, 10 each, for the 20 left.
-    first = _job("1", "core-1", "core", money, [1] * 30 + [None] * 20)
+    first = _job("1", "core-1", "core", money, [1] * 30 + [None] * 20, memory=_seen())
     assert [len(x) for x in mutate.rest_jobs({"core-1": first})[1].values()] == [10, 10]
     jobs = {"core-1": first}
     for name, codes in [
-        ("core-1.r1-1", [None] * 30 + [1] * 10 + [None] * 10),
+        ("core-1.r1-1", [None] * 30 + [1] * 10 + [None] * 10),  # finished its 10
         # Out of time at 4 of its 10: the 6 left are slower still, a job of 4 * 240 / 330 / 2.
         ("core-1.r1-2", [None] * 40 + [0] * 4 + [None] * 6),
         # Stopped before its first change: it says nothing of the pace.
         ("core-1.r1-3", [None] * 50),
     ]:
-        jobs[name] = _job("2", name, "core", money, codes)
+        jobs[name] = _job("2", name, "core", money, codes, memory=_seen(given=10))
+    assert mutate.pace(list(jobs.items())) == 1.0, "4 changes by 4 workers"
     got, names = mutate.rest_jobs(jobs)
     assert [j["name"] for j in got] == [f"core-1.r2-{k}" for k in range(1, 7)]
     assert [len(x) for x in names.values()] == [1] * 6
@@ -708,7 +718,7 @@ def test_a_later_round_is_sized_by_the_slowest_job_of_the_round_that_left_its_ch
 def test_a_rest_round_passes_over_unreached_jobs_and_holds_what_the_matrix_cannot_take(
     monkeypatch, capsys
 ):
-    first = _job("1", "auth-1", "auth", "pkg/auth/users.py", [1] * 4 + [None] * 6)
+    first = _job("1", "auth-1", "auth", "pkg/auth/users.py", [1] * 4 + [None] * 6, None, _seen())
     unreached = _job("1", "keys-1", "keys", "pkg/keys/files.py", [None])
     job = json.loads((unreached / "job.json").read_text())
     (unreached / "job.json").write_text(json.dumps({**job, "unreached": True}))
@@ -787,8 +797,10 @@ def test_a_split_jobs_changes_left_unrun_are_the_rest_of_the_job_it_was_split_fr
     loans = "pkg/ui/loans.py"
     # loans-1 split in two, each running its half; the second ran out of time at 1 of its 3,
     # the pace its round sets: a job each for the 2 left, numbered as rounds after the first.
-    first = _job("1", "loans-1.r0-1", "loans", loans, [1, None, 1, None, 0, None])
-    second = _job("1", "loans-1.r0-2", "loans", loans, [None, 1] + [None] * 4)
+    first = _job("1", "loans-1.r0-1", "loans", loans, [1, None, 1, None, 0, None], None,
+                 _seen(given=3))  # fmt: skip
+    second = _job("1", "loans-1.r0-2", "loans", loans, [None, 1] + [None] * 4, None,
+                  _seen(given=3))  # fmt: skip
     got, names = mutate.rest_jobs({"loans-1.r0-1": first, "loans-1.r0-2": second})
     assert [j["name"] for j in got] == ["loans-1.r1-1", "loans-1.r1-2"]
     assert [x for these in names.values() for x in these] == [
@@ -1309,6 +1321,7 @@ def test_a_run_past_the_memory_limit_is_stopped_and_fails(proj, stand_ins, monke
     out = capsys.readouterr().out
     assert got == 1 and "stopping: " in out and "past the -1 GB limit" in out
     assert mutate._mutmut_pids() == [], "nothing of the run left"
+    assert json.loads((mutate.WORK / mutate.MEMORY_FILE).read_text())["stopped"] is True
     assert "no run yet" in out
 
 
@@ -2006,24 +2019,60 @@ def test_a_capped_change_runs_again_alone_in_a_later_round_and_never_over_an_out
     assert mutate.rest_jobs(jobs)[1] == {"auth-1.r2-1": [n[4]]}
 
 
-def test_a_change_stopped_past_its_workers_memory_runs_again_alone_and_never_over_an_outcome():
+def test_a_change_stopped_past_its_workers_memory_runs_again_with_more_until_one_worker(
+    monkeypatch, capsys
+):
+    """With fewer workers beside it, each allowed more than it had; stopped with a worker alone,
+    which allows the most, it is left not run. An outcome always stands over it."""
+    monkeypatch.setattr(mutate, "CI_LIMIT_GB", 12.0)
     users = "pkg/auth/users.py"
     n = [f"pkg.auth.users.py.x_f__mutmut_{i}" for i in range(4)]  # n[1] .. n[3]
     oom = mutate.OUT_OF_MEMORY
+    # Run before jobs kept their memory: stopped at the config's 3 GB, so 3 workers of 3.3 GB.
     jobs = {"auth-1": _job("1", "auth-1", "auth", users, [1, oom, None])}
     assert mutate.unrun_after(["1"]) == ([], 2)
-    _, names = mutate.rest_jobs(jobs)
-    assert names == {"auth-1.r1-1": [n[3]], "auth-1.r1-2": [n[2]]}, "its own job, alone"
-    # Alone it survives; stopped again elsewhere, it never undoes an outcome.
-    jobs["auth-1.r1-2"] = _job("2", "auth-1.r1-2", "auth", users, [oom, 0, None])
-    assert mutate.merged(list(jobs.values()))[users] == {n[1]: 1, n[2]: 0, n[3]: None}
+    got, names = mutate.rest_jobs(jobs)
+    assert names == {"auth-1.r1-1": [n[2], n[3]]}, "with the changes left unrun"
+    assert got[0]["workers"] == 3
+    # Stopped there at 3.4 GB: 2 workers, of 5 GB each.
+    jobs["auth-1.r1-1"] = _job("2", "auth-1.r1-1", "auth", users, [None, oom, 1], None,
+                               _seen(workers=3, given=2, worker_peak=3.4))  # fmt: skip
+    got, names = mutate.rest_jobs(jobs)
+    assert (names, got[0]["workers"]) == ({"auth-1.r2-1": [n[2]]}, 2)
+    # Stopped with a worker alone: left, said, and counted as nothing left to run.
+    jobs["auth-1.r2-1"] = _job("3", "auth-1.r2-1", "auth", users, [None, oom, None], None,
+                               _seen(workers=1, given=1, worker_peak=10.2))  # fmt: skip
+    assert mutate.rest_jobs(jobs) == ([], {})
+    assert f"auth-1: left not run, stopped past its memory with a worker alone: {n[2]}" in (
+        capsys.readouterr().err)  # fmt: skip
+    assert mutate.unrun_after(["1", "2", "3"]) == ([], 0)
+    # Stopped again elsewhere, it never undoes an outcome.
+    jobs["auth-1.r3-1"] = _job("4", "auth-1.r3-1", "auth", users, [oom, 0, None])
+    assert mutate.merged(list(jobs.values()))[users] == {n[1]: 1, n[2]: 0, n[3]: 1}
 
 
-def test_a_run_of_one_change_alone_has_no_worker_limit_and_others_keep_it(
+def test_a_worker_may_use_its_share_of_the_runs_limit_and_a_rest_job_runs_what_its_memory_allows(
+    monkeypatch,
+):
+    """Plain values: the run's limit less its headroom, shared by its workers, never under the
+    config's `worker_gb`; a rest job's workers, the most whose share is more than a worker of its
+    module was seen to use, up to `rest_workers`."""
+    assert (mutate.WORKER_GB, mutate.HEADROOM_GB, mutate.REST_WORKERS) == (3.0, 2.0, 4)
+    assert [mutate.allowance(12, w) for w in (1, 2, 3, 4)] == [10.0, 5.0, 10 / 3, 3.0]
+    assert mutate.allowance(15, 6) == 3.0, "a full-width job keeps the config's worker_gb"
+    monkeypatch.setattr(mutate, "CI_LIMIT_GB", 12.0)
+    needs = [0.0, 2.9, 3.0, 3.3, 3.4, 4.1, 4.9, 5.0, 9.9, 10.0, 14.0]
+    assert [mutate.rest_workers_for(n) for n in needs] == [4, 4, 3, 3, 2, 2, 2, 1, 1, 1, 1]
+    monkeypatch.setattr(mutate, "REST_WORKERS", 2)
+    assert mutate.rest_workers_for(0.0) == 2
+
+
+def test_a_runs_worker_may_use_its_share_of_the_limit_and_the_job_keeps_what_they_used(
     proj, stand_ins, monkeypatch, capsys
 ):
-    """A later round's job of one change (one stopped past its worker's memory) has the runner to
-    itself: no worker is stopped for its own memory; the run's own limit still stands."""
+    """A change run alone has the runner to itself: its worker may use the run's limit less the
+    headroom; a run of fewer workers allows each more, never under `worker_gb`; `--worker-limit`
+    stands when given. The run's workers and the memory they used go in the job's record."""
     caps = []
 
     def runaways(workers, cap):
@@ -2032,12 +2081,59 @@ def test_a_run_of_one_change_alone_has_no_worker_limit_and_others_keep_it(
 
     monkeypatch.setattr(mutate, "runaways", runaways)
     one = "pkg.money.x_total__mutmut_1"
-    assert mutate.main(["run", "pkg/money.py", "--worker-limit", "2", "--only", one]) == 0
-    assert caps and set(caps) == {float("inf")}
-    caps.clear()
-    assert mutate.main(["run", "pkg/money.py", "--worker-limit", "2"]) == 0
-    assert caps and set(caps) == {2.0}
+    for given, cap in [(["--only", one], 10.0), (["--workers", "2"], 5.0),
+                       (["--workers", "4"], 3.0),
+                       (["--only", one, "--worker-limit", "2"], 2.0)]:  # fmt: skip
+        caps.clear()
+        assert mutate.main(["run", "pkg/money.py", "--limit", "12", *given]) == 0
+        assert caps and set(caps) == {cap}, given
     capsys.readouterr()
+    assert mutate.main(["run", "pkg/money.py", "--limit", "12", "--only", one]) == 0
+    out = mutate.SCRATCH / "mutate-ci" / "8" / "mutation-core-1"
+    assert mutate.main(["export", str(out), "--name", "core-1", "--area", "core",
+                        "--modules", "pkg/money.py"]) == 0  # fmt: skip
+    seen = json.loads((out / "job.json").read_text())["memory"]
+    assert {k: seen[k] for k in ("workers", "worker_gb", "limit_gb", "given", "stopped")} == {
+        "workers": 1, "worker_gb": 10.0, "limit_gb": 12.0, "given": 1,
+        "stopped": False}  # fmt: skip
+    assert seen["peak_gb"] >= 0 and seen["worker_peak_gb"] >= 0
+    # A run of the modules' every change: given none by name.
+    assert mutate.main(["run", "pkg/money.py", "--workers", "2"]) == 0
+    seen = json.loads((mutate.WORK / mutate.MEMORY_FILE).read_text())
+    assert (seen["workers"], seen["given"]) == (2, 0)
+    capsys.readouterr()
+
+
+def test_a_memory_hungry_modules_rest_runs_fewer_workers_each_with_many_changes(
+    monkeypatch, capsys
+):
+    """The case that sized every job at one change: a round whose jobs of one change each
+    finished it, and whose others were stopped past the run's limit after a few, says nothing of
+    the pace; the changes left, those stopped past their worker's memory among them, go to jobs
+    of as many workers as a worker's memory seen allows, each given what its estimates allow."""
+    monkeypatch.setattr(mutate, "CI_LIMIT_GB", 12.0)
+    views = "pkg/store/views.py"
+    oom = mutate.OUT_OF_MEMORY
+    # The slowest change's tests take 4,320 s: a job of 2 workers is given 2 * 240 min * 2 of
+    # them, 13 changes.
+    estimates = {"pkg.store.views.py.x_f__mutmut_1": 2 * mutate.REST_MINUTES * 60 * 3 / 20}
+    codes = [1] * 10 + [oom] * 4 + [None] * 56  # 70 changes, run before jobs kept their memory
+    jobs = {"store-2": _job("1", "store-2", "store", views, codes, estimates)}
+    alone = [_seen(workers=1, given=1, worker_peak=4.1)] * 2
+    stopped = [_seen(given=30, worker_peak=3.0, stopped=True)] * 2
+    # Two of those stopped past their memory, 13 and 14, finished alone; 15 to 18 of the unrun
+    # finished before their jobs were stopped past the run's limit.
+    finished = [[None] * 12 + [1], [None] * 13 + [0], [None] * 14 + [1, 1, 1], [None] * 17 + [1]]
+    for k, (these, seen) in enumerate(zip(finished, alone + stopped), 1):
+        jobs[f"store-2.r1-{k}"] = _job("2", f"store-2.r1-{k}", "store", views, these, None, seen)
+    assert mutate.pace(list(jobs.items())) is None
+    got, names = mutate.rest_jobs(jobs)
+    left = sorted(f"pkg.store.views.py.x_f__mutmut_{i}" for i in [11, 12, *range(19, 71)])
+    assert sorted(n for these in names.values() for n in these) == left
+    # A worker was seen to use 4.1 GB: 2 workers of 5 GB, 13 changes a job for the 54 left.
+    assert [(j["workers"], j["size"]) for j in got] == [(2, "11 changes")] * 4 + [
+        (2, "10 changes")]  # fmt: skip
+    assert names["store-2.r2-1"] == left[0::5]
 
 
 def test_catchers_go_from_a_jobs_artifact_to_the_areas_record_and_into_the_next_run(

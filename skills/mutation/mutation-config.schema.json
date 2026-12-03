@@ -103,7 +103,7 @@
     },
     "worker_gb": {
       "type": "number",
-      "description": "Optional, 3 when left out: run's default --worker-limit, the GB of its own past which a change's worker is stopped and the change counted not run, for a later round that runs it alone, without this limit (the run's own, limit_gb or --limit, still applies)."
+      "description": "Optional, 3 when left out: the least GB of its own a change's worker may use before it is stopped and the change counted not run, for a later round with fewer workers beside it; a run's worker may use its share of the run's limit less 2 GB when that is more (run --worker-limit sets it outright)."
     },
     "unread_text": {
       "type": "object",
@@ -203,6 +203,11 @@
           "type": "integer",
           "minimum": 1,
           "description": "The workers a job runs (4)."
+        },
+        "limit_gb": {
+          "type": "number",
+          "minimum": 1,
+          "description": "The GB (PSS) a job's run is stopped past (its --limit; limit_gb when left out): a rest job's workers are as many as allow each more than a worker of its module was seen to use."
         },
         "matrix": {
           "type": "integer",

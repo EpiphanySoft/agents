@@ -29,8 +29,9 @@ is never changed or deleted by a run. The test map is built afresh every run: a 
 the last one never tries tests added since. `--only` reruns chosen changes (names or globs,
 `pkg.ledger.lots.x__consume__mutmut_*`). The run is stopped if its processes pass the memory
 limit, measured as PSS, since mutmut's workers rename themselves `mutmut: <change>`; a worker
-past its own limit is stopped with `OUT_OF_MEMORY`, its change counted not run, for a later round
-that runs it alone, where no worker limit applies (the run's own limit still does). When mutmut's fork server, which
+past its own limit (its share of the run's, or `worker_gb` if more) is stopped with
+`OUT_OF_MEMORY`, its change counted not run, for a later round that runs it with fewer workers
+beside it, each allowed more. When mutmut's fork server, which
 runs the changes, crashes, the changes it had in flight are set aside as crashed, never run
 again, and mutmut resumes in the same mutants/ without them, at most `CRASH_ROUNDS` times; a
 crash before any change ran (its stats, its clean run) stops the run. Each change's session
@@ -112,8 +113,9 @@ STATS_FILE = "mutmut-stats.json"  # mutmut's stats, in mutants/, which it loads 
 UNREAD_FILE = "unread.txt"  # in mutants/ and a job's export: its changes to text nothing reads
 
 # A change's worker stopped past its own memory limit (`run_mutmut`) ends with this signal, which
-# mutmut records as this exit code: not run, for a later round that runs it alone, without the
-# worker limit. Never killed: the worker's growth, not a test, stopped it.
+# mutmut records as this exit code: not run, for a later round that runs it with fewer workers
+# beside it, each allowed more (`rest_workers_for`). Never killed: the worker's growth, not a test,
+# stopped it.
 OUT_OF_MEMORY = -signal.SIGUSR1
 # A change in flight when mutmut's fork server crashed, given this exit code by the run so that
 # mutmut, resumed, counts it done: no process ends with it (0 to 255, or a signal's negative).
@@ -125,7 +127,8 @@ OUTCOME = {1: "killed", 3: "killed", OUT_OF_MEMORY: "not run", 0: "survived", 5:
            33: "no tests", 34: "skipped",
            36: "timeout", 24: "timeout", -24: "timeout", 152: "timeout", 255: "timeout",
            37: "type check", CRASHED: "crashed", CAPPED: "not run", None: "not run"}  # fmt: skip
-# A change run again alone in a later round: stopped past its cap or its worker's memory limit.
+# A change run again in a later round, though it has an exit code: stopped past its cap (alone,
+# uncapped) or past its worker's memory limit (with fewer workers beside it).
 ALONE = (CAPPED, OUT_OF_MEMORY)
 # A record's outcomes, in this order; "suspicious" and the rest count as not run.
 COUNTED = ("killed", "timeout", "survived", "no tests", "crashed", "not run")
@@ -167,6 +170,11 @@ UNFIT: dict[str, str] = {}
 INSTALL = [["uv", "sync", "--frozen", "--group", "mutation", "--quiet"]]
 TESTRUN_ARGS: list[str] = []
 LIMIT_GB, WORKER_GB = 15.0, 3.0
+# Of a run's limit, what its workers' shares leave free: mutmut's own process and the pages its
+# workers share (0.4 GB in MoolaKata's jobs), and what a worker grows between two of the memory
+# watch's looks, 5 s apart (`allowance`).
+HEADROOM_GB = 2.0
+MEMORY_FILE = "memory.json"  # in WORK: the last run's workers and the memory they used
 CHANGE_MINUTES = 20.0
 UNREAD: dict | None = None  # the config's `unread_text` (plugins/mutation_unread.py)
 AREA_HOOK: str | None = None
@@ -174,6 +182,7 @@ DEFAULT_AREA, AREA_PREFIX, AREA_GLOBS = "core", "", ["*"]
 SIZE, PARALLEL = 1000, 20
 LEAST_PER_JOB, CHANGED_PER_JOB = 500, 100
 JOB_MINUTES, REST_MINUTES, REST_WORKERS, MATRIX = 330, 240, 4, 256
+CI_LIMIT_GB = 15.0  # a CI job's --limit, which a rest job's workers are sized against
 PART_ENV: str | None = None
 POLL = 300  # seconds between looks at a workflow run under way
 READ_WAITS = (10, 30, 60)  # seconds before each try again of a failed gh read of a run
@@ -242,6 +251,7 @@ def setup(path: Path | str) -> None:
     global CHANGE_MINUTES, UNREAD
     global AREA_HOOK, DEFAULT_AREA, AREA_PREFIX, AREA_GLOBS, SIZE, PARALLEL, LEAST_PER_JOB
     global CHANGED_PER_JOB, JOB_MINUTES, REST_MINUTES, REST_WORKERS, MATRIX, PART_ENV
+    global CI_LIMIT_GB
     path = Path(path).resolve()
     try:
         cfg = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -299,6 +309,7 @@ def setup(path: Path | str) -> None:
     LEAST_PER_JOB, CHANGED_PER_JOB = ci.get("least_per_job", 500), ci.get("changed_per_job", 100)
     JOB_MINUTES, REST_MINUTES = ci.get("job_minutes", 330), ci.get("rest_minutes", 240)
     REST_WORKERS, MATRIX = ci.get("rest_workers", 4), ci.get("matrix", 256)
+    CI_LIMIT_GB = float(ci.get("limit_gb", LIMIT_GB))
     PART_ENV = ci.get("part_env")
     _area_function.cache_clear()
 
@@ -751,11 +762,37 @@ def mutmut_command(args, names: list[str] | None = None) -> list[str]:
             *only]  # fmt: skip
 
 
+def named(picked: list[str]) -> bool:
+    """Whether changes chosen are each one change's name, none of them a glob."""
+    return not any(c in n for n in picked for c in "*?[")
+
+
 def alone(args) -> bool:
     """Whether the run chose one change by its name: a job of its own, for a change capped
     before."""
     picked = chosen(args)
-    return len(picked) == 1 and not any(c in picked[0] for c in "*?[")
+    return len(picked) == 1 and named(picked)
+
+
+def allowance(limit: float, workers: int) -> float:
+    """The memory of its own one of `workers` workers may use in a run stopped past `limit`: its
+    share of the limit, less `HEADROOM_GB`, or the config's `worker_gb` when that is more. A job
+    of fewer workers allows each more; one of a single worker, the whole limit less the
+    headroom."""
+    return max(WORKER_GB, (limit - HEADROOM_GB) / max(1, workers))
+
+
+def run_workers(args) -> int:
+    """The changes a run runs at once: one for a change run alone, else `--workers`."""
+    return 1 if alone(args) else args.workers
+
+
+def worker_cap(args) -> float:
+    """The memory of its own a run's worker may use: `--worker-limit` when given, else its
+    `allowance`, so a change run alone, or with fewer workers beside it, may use more."""
+    if args.worker_limit is not None:
+        return args.worker_limit
+    return allowance(args.limit, run_workers(args))
 
 
 def change_env(args) -> dict[str, str]:
@@ -795,10 +832,7 @@ def run_mutmut(args, resume: bool = False, names: list[str] | None = None) -> tu
     proc = subprocess.Popen(mutmut_command(args, names), cwd=RUN_DIR, env=env, stdout=log,  # noqa: S603
                             stderr=subprocess.STDOUT)  # fmt: skip
     peak, largest, stopped = 0.0, 0.0, threading.Event()
-
-    # A change run alone (a later round's, for one stopped before) has the runner to itself: no
-    # worker limit, the run's own still standing.
-    cap = float("inf") if alone(args) else args.worker_limit
+    cap = worker_cap(args)
 
     def watch() -> None:
         nonlocal peak, largest
@@ -807,7 +841,7 @@ def run_mutmut(args, resume: bool = False, names: list[str] | None = None) -> tu
             largest = max([largest, *(gb for _, gb in workers.values())])
             for pid in runaways(workers, cap):
                 name, gb = workers[pid]
-                print(f"stopped {name}: {gb:.1f} GB of its own, past {args.worker_limit:.1f} GB")
+                print(f"stopped {name}: {gb:.1f} GB of its own, past {cap:.1f} GB")
                 with contextlib.suppress(OSError):
                     os.kill(pid, -OUT_OF_MEMORY)
             gb = _pss_gb()
@@ -820,15 +854,37 @@ def run_mutmut(args, resume: bool = False, names: list[str] | None = None) -> tu
             time.sleep(5)
 
     threading.Thread(target=watch, daemon=True).start()
+    keep_memory(args, cap, peak, largest, False)
     while proc.poll() is None:
         time.sleep(30)
         print(f"  {_progress()}", flush=True)
+        # Kept as it goes: a job out of time is stopped before the run ends.
+        keep_memory(args, cap, peak, largest, False)
     log.close()
+    keep_memory(args, cap, peak, largest, stopped.is_set())
     print(
         f"peak memory {peak:.1f} GB (PSS), a worker's own at most {largest:.1f} GB; "
         f"log: {WORK / 'mutmut.log'}"
     )
     return proc.returncode, stopped.is_set()
+
+
+def keep_memory(args, cap: float, peak: float, largest: float, stopped: bool) -> None:
+    """The run's workers and the memory they used so far, in `MEMORY_FILE`, which `export` keeps
+    in the job's record: what a later round's jobs are sized by (`rest_workers_for`, `pace`). Its
+    peaks are the most of this run and any mutmut it ran before (after a drop, or a crash)."""
+    path = WORK / MEMORY_FILE
+    picked = chosen(args)
+    seen = {"workers": run_workers(args), "worker_gb": round(cap, 2), "limit_gb": args.limit,
+            "given": len(picked) if picked and named(picked) else 0, "peak_gb": round(peak, 2),
+            "worker_peak_gb": round(largest, 2), "stopped": stopped}  # fmt: skip
+    if path.exists():
+        was = json.loads(path.read_text())
+        seen["peak_gb"] = max(seen["peak_gb"], was["peak_gb"])
+        seen["worker_peak_gb"] = max(seen["worker_peak_gb"], was["worker_peak_gb"])
+        seen["stopped"] = stopped or was["stopped"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(seen) + "\n")
 
 
 def failed_in_mutmut() -> dict | None:
@@ -909,6 +965,7 @@ def run(args) -> int:
     UNREACHED.unlink(missing_ok=True)
     DROPPED.unlink(missing_ok=True)
     ERRORS.unlink(missing_ok=True)
+    (WORK / MEMORY_FILE).unlink(missing_ok=True)
     if not tests:
         # mutmut can't run without tests; every change is untested. `export` says so.
         print("no test file reaches these modules (one run as a subprocess, say): nothing run")
@@ -1828,6 +1885,8 @@ def export(args) -> int:
         job["unreached"] = True
     if crashed := crashed_in(codes(src)):
         job["crashed"] = crashed
+    if (WORK / MEMORY_FILE).exists():
+        job["memory"] = json.loads((WORK / MEMORY_FILE).read_text())
     (out / "job.json").write_text(json.dumps(job) + "\n")
     changes = sum(sum(c.values()) for c in by_file.values())
     print(f"{out}: {changes} changes, {len(survivors)} survivors")
@@ -1905,10 +1964,13 @@ def lay_in_catchers(modules: list[str], more: list[str]) -> None:
 # slowest: each at least the slowest it reached (its estimate is a change's worst case, every
 # one of its tests run, as for a survivor). A killed change stops at its first failing test, and
 # fewer than half survive, so a job is given twice what its worst case allows. An estimate is
-# its tests' time alone, not a change's session around them, so no more than half what the
-# slowest job of its latest round finished in the same time either (those left are slower than
-# those it reached): the first run, then the round that left them. A job that runs out of time
-# again leaves the rest to the next round.
+# its tests' time alone, not a change's session around them, so no more than half what a
+# worker of the slowest job of its latest round to run out of time finished in the same time
+# either (those left are slower than those it reached): the first run, then the round that left
+# them. A job that runs out of time again leaves the rest to the next round.
+# A job's workers are as many as its module allows by the memory a worker of its jobs was seen to
+# use, each allowed more than that (`rest_workers_for`): a module whose tests grow a worker large
+# runs fewer at once, down to one, with more changes each, rather than stopping them or the run.
 
 
 def source_of(name: str) -> str:
@@ -1922,13 +1984,56 @@ def round_of(name: str) -> int:
     return int(m.group(1)) if m else 0
 
 
-def pace(named: list[tuple[str, Path]]) -> int:
-    """The fewest changes a job of the latest round that finished any finished in its time."""
-    by_round: dict[int, list[int]] = defaultdict(list)
+def memory_of(d: Path) -> dict | None:
+    """A job's record of its workers and the memory they used (`keep_memory`): none for a job run
+    before jobs kept it."""
+    return json.loads((d / "job.json").read_text()).get("memory")
+
+
+def pace(named: list[tuple[str, Path]]) -> float | None:
+    """The fewest changes a worker finished, in a job of the latest round that ran out of time:
+    one whose record shows it neither stopped past the run's limit nor finished every change it
+    was given. None when no job did: a job that finished its changes (one run alone among them),
+    one stopped for its memory, or one with no record says nothing of the pace."""
+    by_round: dict[int, list[float]] = defaultdict(list)
     for name, d in named:
-        if n := sum(c is not None for keys in merged([d]).values() for c in keys.values()):
-            by_round[round_of(name)].append(n)
-    return min(by_round[max(by_round)]) if by_round else 0
+        seen = memory_of(d)
+        if not seen or seen["stopped"]:
+            continue
+        keys = [c for keys in merged([d]).values() for c in keys.values()]
+        done = sum(c is not None for c in keys)
+        if 0 < done < (seen["given"] or len(keys)):
+            by_round[round_of(name)].append(done / seen["workers"])
+    return min(by_round[max(by_round)]) if by_round else None
+
+
+def need_of(dirs: list[Path]) -> float:
+    """The most memory of its own a worker of these jobs was seen to use: each job's record, or,
+    for a job with none that stopped a change's worker past its memory, the config's
+    `worker_gb`, where it was stopped."""
+    most = 0.0
+    for d in dirs:
+        if seen := memory_of(d):
+            most = max(most, seen["worker_peak_gb"])
+        elif OUT_OF_MEMORY in (c for keys in codes(d / "src").values() for c in keys.values()):
+            most = max(most, WORKER_GB)
+    return most
+
+
+def rest_workers_for(need: float) -> int:
+    """The most workers, up to `REST_WORKERS`, a rest job may run so that each may use more than
+    `need` (its `allowance` at the CI jobs' limit): a change stopped past its worker's memory
+    gets more in the next. One, the least, when none does."""
+    fits = [w for w in range(1, REST_WORKERS + 1) if allowance(CI_LIMIT_GB, w) > need]
+    return max(fits, default=1)
+
+
+def spent_of(dirs: list[Path]) -> set[str]:
+    """The changes stopped past their worker's memory in a job of one worker, which allows the
+    most: no later round gives them more, so they are left not run."""
+    return {n for d in dirs if (memory_of(d) or {}).get("workers") == 1
+            for keys in codes(d / "src").values()
+            for n, c in keys.items() if c == OUT_OF_MEMORY}  # fmt: skip
 
 
 def slowest(dirs: list[Path]) -> float:
@@ -1942,9 +2047,11 @@ def slowest(dirs: list[Path]) -> float:
 
 
 def rest_jobs(jobs: dict[str, Path]) -> tuple[list[dict], dict[str, list[str]]]:
-    """Jobs for the changes the runs left unrun, each baseline job's split by its estimates, a
-    change stopped past its cap or its worker's memory limit in a job of its own (neither applies
-    there), and each new job's changes."""
+    """Jobs for the changes the runs left unrun, each baseline job's, with those stopped past
+    their worker's memory, split by its estimates and pace among jobs of as many workers as its
+    memory allows (`rest_workers_for`), a change stopped past its cap in a job of its own
+    (uncapped there), and each new job's changes. A change stopped past its memory with a worker
+    alone is left not run, and said."""
     by_source: dict[str, list[tuple[str, Path]]] = defaultdict(list)
     for name, d in jobs.items():
         by_source[source_of(name)].append((name, d))
@@ -1959,15 +2066,22 @@ def rest_jobs(jobs: dict[str, Path]) -> tuple[list[dict], dict[str, list[str]]]:
             print(f"{source} ran nothing: run it again by name", file=sys.stderr)
             continue
         codes_now = [(n, c) for keys in merged(dirs).values() for n, c in keys.items()]
-        unrun = sorted(n for n, c in codes_now if c is None)
-        capped = sorted(n for n, c in codes_now if c in ALONE)
+        spent = spent_of(dirs)
+        if gone := sorted(n for n, c in codes_now if c == OUT_OF_MEMORY and n in spent):
+            print(f"{source}: left not run, stopped past its memory with a worker alone: "
+                  f"{' '.join(gone)}", file=sys.stderr)  # fmt: skip
+        unrun = sorted(n for n, c in codes_now
+                       if c is None or c == OUT_OF_MEMORY and n not in spent)  # fmt: skip
+        capped = sorted(n for n, c in codes_now if c == CAPPED)
+        workers = rest_workers_for(need_of(dirs))
+        parts = [(these, workers) for these in split_unrun(named, unrun, workers)]
         r = max(round_of(n) for n, _ in named) + 1
-        for k, these in enumerate(split_unrun(named, unrun) + [[n] for n in capped], 1):
+        for k, (these, w) in enumerate(parts + [([n], 1) for n in capped], 1):
             name = f"{source}.r{r}-{k}"
             names[name] = these
             out.append({"name": name, "area": first["area"], "lines": 0,
                         "size": f"{len(these)} changes", "modules": first["modules"],
-                        "only": f"{name}.txt"})  # fmt: skip
+                        "only": f"{name}.txt", "workers": w})  # fmt: skip
     if len(out) > MATRIX:
         print(f"{len(out) - MATRIX} jobs wait for the next round", file=sys.stderr)
         out = out[:MATRIX]
@@ -1975,15 +2089,18 @@ def rest_jobs(jobs: dict[str, Path]) -> tuple[list[dict], dict[str, list[str]]]:
     return out, names
 
 
-def split_unrun(named: list[tuple[str, Path]], unrun: list[str]) -> list[list[str]]:
-    """A baseline job's changes left without an outcome, split into jobs by its estimates and
-    pace, dealt out so one function's changes are spread."""
+def split_unrun(
+    named: list[tuple[str, Path]], unrun: list[str], workers: int = REST_WORKERS
+) -> list[list[str]]:
+    """A baseline job's changes left without an outcome, split into jobs of `workers` workers by
+    its estimates and pace, dealt out so one function's changes are spread."""
     if not unrun:
         return []
     dirs = [d for _, d in named]
     worst = slowest(dirs)
-    each = int(2 * REST_MINUTES * 60 * REST_WORKERS / worst) if worst else len(unrun)
-    each = min(each, int(pace(named) * REST_MINUTES / JOB_MINUTES / 2))
+    each = int(2 * REST_MINUTES * 60 * workers / worst) if worst else len(unrun)
+    if (per_worker := pace(named)) is not None:
+        each = min(each, int(per_worker * workers * REST_MINUTES / JOB_MINUTES / 2))
     parts = max(1, -(-len(unrun) // max(1, each)))
     return [unrun[k::parts] for k in range(parts)]
 
@@ -2492,13 +2609,12 @@ def unrun_after(runs: list[str]) -> tuple[list[str], int]:
         if not json.loads((d / "job.json").read_text()).get("unreached"):
             by_source.setdefault(source_of(name), []).append(d)
     empty = sorted(s for s, ds in by_source.items() if ran_nothing(ds))
-    left = sum(
-        c is None or c in ALONE
-        for s, ds in by_source.items()
-        if s not in empty
-        for keys in merged(ds).values()
-        for c in keys.values()
-    )
+    left = 0
+    for s, ds in by_source.items():
+        if s not in empty:
+            spent = spent_of(ds)
+            left += sum(c is None or c in ALONE and n not in spent
+                        for keys in merged(ds).values() for n, c in keys.items())  # fmt: skip
     return empty, left
 
 
@@ -2627,9 +2743,10 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("--only", nargs="*", help="rerun only these changes (names or globs)")
     r.add_argument("--only-file", help="and those named in this file, one a line")
     r.add_argument("--limit", type=float, default=LIMIT_GB, help="stop past this many GB")
-    r.add_argument("--worker-limit", type=float, default=WORKER_GB,
+    r.add_argument("--worker-limit", type=float,
                    help="stop a change's worker past this many GB of its own; the change is "
-                        "not run, for a later round alone")  # fmt: skip
+                        "not run, for a later round with fewer workers (by default its share of "
+                        "--limit, or worker_gb if more)")  # fmt: skip
     r.add_argument("--map", help="a test map (testmap's map.json): its tests are added")
     r.add_argument("--catchers", nargs="*",
                    help="more catchers to order the tests by: an area's file, or a job's "
@@ -2643,7 +2760,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--workers", type=int, default=os.cpu_count() or 4,
                    help="processes making the changes")  # fmt: skip
     s.add_argument("--limit", type=float, default=LIMIT_GB, help="stop past this many GB")
-    s.add_argument("--worker-limit", type=float, default=WORKER_GB, help=argparse.SUPPRESS)
+    s.add_argument("--worker-limit", type=float, help=argparse.SUPPRESS)
     sm = sub.add_parser("stats-merge", help="the stats parts as one, for the jobs")
     sm.add_argument("dir", help="the parts' folder (stats --out)")
     sm.add_argument("--out", required=True, help="where the merged stats and stats.json go")

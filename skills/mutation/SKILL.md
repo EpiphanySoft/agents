@@ -23,7 +23,7 @@ always settles one way. The examples here use mutmut, a Python tool; its words (
 | timeout | far slower than the unchanged tests, usually a loop the change made endless | counts as caught |
 | survived | every test passed with the change | settled (below) |
 | no tests | no test calls the function in the tests' own process, or, where a change runs the tests of its lines, none runs the lines it changes | work for the sweep (below) |
-| not run | the job ended first (out of time, stopped), or the change's tests ran past its cap, or its worker passed its memory limit | run in a later round; a capped or memory-stopped change alone, with neither limit; a baseline has none |
+| not run | the job ended first (out of time, stopped), or the change's tests ran past its cap, or its worker passed its memory limit | run in a later round: a capped change alone, uncapped; a memory-stopped one with fewer workers beside it, each allowed more (left not run once stopped with a worker alone); a baseline has none |
 | other | ended any other way: **crashed** (the tool's process that runs the changes died while it ran, so it and the changes running beside it have no outcome), a tool error | looked into, each one; a crashed change is named in the records and not run again by its run |
 
 **The cap.** A change's tests run at most a set time (the project's, 20 minutes by default), or
@@ -31,11 +31,25 @@ always settles one way. The examples here use mutmut, a Python tool; its words (
 run**, never timeout: a slow survivor would otherwise be scored caught. A later round runs it
 alone, with no cap.
 
-**The memory limit.** A change's worker may use a set memory of its own (the project's
-`worker_gb`, 3 GB by default) beside the run's whole limit; past it the worker is stopped and the
-change counted **not run**, never killed: its worker's growth stopped it, not a test, and a change
-whose tests all pass can grow one past the limit in a long session. A later round runs it alone,
-with no worker limit (it has the runner to itself); the run's own limit still guards the runner.
+**The memory limit.** A change's worker may use a set memory of its own beside the run's whole
+limit: its share of that limit, less a headroom of 2 GB (mutmut's own process, the pages its
+workers share, and a worker's growth between two looks), or the project's `worker_gb` (3 GB by
+default) when that is more. So a job of all its workers keeps `worker_gb`, one of fewer allows each
+more, and a change run alone may use the whole limit less the headroom (10 GB of 12). Past it the
+worker is stopped and the change counted **not run**, never killed: its worker's growth stopped
+it, not a test, and a change whose tests all pass can grow one past the limit in a long session.
+A later round runs it with fewer workers beside it, each allowed more than its worker used (below);
+stopped with a worker alone, which allows the most, it is left not run.
+
+**A later round's jobs.** Each job records its workers and the memory they used (`job.json`'s
+`memory`), and a module's changes left unrun, with those stopped for their memory, are dealt out
+among jobs of as many workers as allow each more than the most a worker of its jobs was seen to
+use (`worker_gb` for a job run before the record), at the CI jobs' limit (`ci.limit_gb`), down to
+one: a module whose tests grow a worker large runs fewer at once, with more changes each, rather
+than one change a job. A job's changes are what its workers can run in its time by mutmut's
+estimates, and no more than half what a worker finished in a job of the latest round that ran out
+of time; a job that finished what it was given, was stopped at the run's limit, or kept no record
+says nothing of that pace.
 
 **Text nothing reads.** A change whose only difference is in text nothing reads is not generated:
 the project names it in its config (`unread_text`): keyword arguments whose string value nothing
@@ -346,9 +360,10 @@ tests". `export` puts
 `catchers.jsonl` in a CI job's artifact; `gather` merges the jobs' into the records' folder as
 `catchers/<area>.json` (function, then change, then the test that caught it; a later job's over an
 earlier one's), whether or not it records; and `run` lays the catchers of its modules' areas, with
-any `--catchers` files, into its tree before mutmut starts. `plan --rest` gives each capped change,
-and each one whose worker the run stopped past `worker_gb` (exit code `-SIGUSR1`), a job of its
-own, where a run of one change by name has no cap and no worker limit; an outcome always stands
+any `--catchers` files, into its tree before mutmut starts. `plan --rest` gives each capped change
+a job of its own, where a run of one change by name has no cap and one worker; a change whose
+worker the run stopped past its memory (exit code `-SIGUSR1`) joins its module's changes left
+unrun, in jobs of the workers its memory allows (each job's `workers`); an outcome always stands
 over either.
 
 **Text nothing reads**, as the script does it: with the config's `unread_text`, every run starts
@@ -410,7 +425,8 @@ there), and holds only what is the project's own:
 - how modules map to areas: a function of the project's (`module:name`) or the package's first
     folder, the default area, and the prefix left off records' names;
 - the CI side: the repository and workflow the baseline starts, and its jobs' shape (minutes,
-    workers, the most jobs a run takes), as the project's workflow runs them;
+    workers, the run's memory limit, the most jobs a run takes), as the project's workflow runs
+    them;
 - the command the project calls it by, for its help and the commands its messages suggest.
 
 **The workflow** is the project's own. It runs `testrun` in parts and uploads each part's
@@ -418,8 +434,8 @@ there), and holds only what is the project's own:
 then a plan job runs `preflight`, `testmap`, `stats-merge` and `plan` (with the inputs `areas`,
 `jobs`, `parallel`, `rest` and `changed`, as `baseline` dispatches them) and uploads `map.json`
 with the map's `lines/`, the merged stats and `<scratch>/rest/`; then a job per planned job runs
-`run <modules> --map ... --stats ...` (`--only-file` for a job that runs some changes) under a
-time limit, and `export`, uploading the result as `mutation-<job name>`, which `gather`
+`run <modules> --map ... --stats ...` (`--only-file` for a job that runs some changes, `--workers`
+its `workers` when the plan names them, `--limit` the config's `ci.limit_gb`) under a time limit, and `export`, uploading the result as `mutation-<job name>`, which `gather`
 downloads.
 
 **Its tests**, `test_mutate.py` beside it, run with pytest alone, against a tiny project in a
