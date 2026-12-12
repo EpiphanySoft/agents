@@ -93,6 +93,21 @@ The adjacent `skills/relay` skill describes how to run one.
 - A relay runs only when I ask for one for that piece of work.
 - Choices that are mine, such as a walk thru's questions, stay with the coordinator, never an agent.
 
+# Rules that belong here
+
+This file and its skills hold the rules every project shares. When a project gains a rule of its own
+(a memory, or a rule in its `CLAUDE.md` or docs) that reads as general rather than about that
+project, tell me: it likely belongs here, and I decide whether it goes to this repository as a PR.
+Once it is here and the project's `agents/` pin includes it, the project's own copy is deleted.
+
+# One PR at a time
+
+Work in a repository goes into one open PR at a time, never spread across several: two PRs that
+touch the same file conflict, and their merges have to be done one by one. When new work comes up
+while a PR is open there, ask before starting it whether it goes into that PR or waits for its
+merge. It doesn't apply to a workflow of our own that runs several, such as stacking a series of
+PRs, or when a skill describes a more elaborate process (`skills/review-triage`'s schedule, say).
+
 # PR terms
 
 "Confirm" and "cleanup" are what to do once a PR is merged; "confirm and cleanup" means both, in
@@ -154,16 +169,19 @@ Only after confirm passes, in this order:
 
 # PR updates
 
-Every update to me about an open PR ends with where its merge stands, as its last line:
+Every update to me about an open PR ends with where its merge stands, as its last line, which starts
+with the PR's number (`#133: `), even when only one PR is open:
 
-- `Merge waits on ...`, naming each thing still in front of my pressing merge (a CI run, an answer
-    from me, a fix, a sign-off), in the order it will happen, and ending with how long until only
-    my merge is left and the time that is: `Merge waits on CI, then sign-off. ETA 1h 43m (3:30 PM)`.
+- `#133: Merge waits on ...`, naming each thing still in front of my pressing merge (a CI run, an
+    answer from me, a fix, a sign-off), in the order it will happen, and ending with how long until
+    only my merge is left and the time that is:
+    `#133: Merge waits on CI, then sign-off. ETA 1h 43m (3:30 PM)`.
     The time follows Message timestamps, without naming its zone. Time waiting on my answer isn't
     counted: the ETA then runs from my giving it (`ETA 25m after your answer`).
-- `Merge is yours.` when nothing is left but my approving the PR and merging it.
+- `#133: Merge is yours.` when nothing is left but my approving the PR and merging it.
 
-With several PRs open, one line each, named by number.
+With several PRs open, one line each. The number says which PR the line is about, which a bare
+`Merge is yours.` doesn't when PRs open and merge every hour.
 
 # Message timestamps
 
