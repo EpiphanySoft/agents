@@ -409,8 +409,8 @@ earlier one's work, so nothing is left to settle but the order of the merges.
     cleanup (the shared `CLAUDE.md` PR terms), then `next`.
 
 **Where the merge stands.** Every update to the owner about a unit's pull request ends with it, as
-the shared `CLAUDE.md` says (*PR updates*): "#N: Merge waits on ...", naming what is still to come
-of the list above, or "#N: Merge is yours."
+the shared `CLAUDE.md` says (*PR updates*): "<repo>#N: Merge waits on ...", naming what is still to
+come of the list above, or "<repo>#N: Merge is yours."
 
 ## What comes up mid-work
 
