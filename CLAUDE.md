@@ -170,18 +170,20 @@ Only after confirm passes, in this order:
 # PR updates
 
 Every update to me about an open PR ends with where its merge stands, as its last line, which starts
-with the PR's number (`#133: `), even when only one PR is open:
+with the PR's repository and number (`agents#30: `, the repository's name without its owner), even
+when only one PR is open:
 
-- `#133: Merge waits on ...`, naming each thing still in front of my pressing merge (a CI run, an
-    answer from me, a fix, a sign-off), in the order it will happen, and ending with how long until
-    only my merge is left and the time that is:
-    `#133: Merge waits on CI, then sign-off. ETA 1h 43m (3:30 PM)`.
+- `agents#30: Merge waits on ...`, naming each thing still in front of my pressing merge (a CI run,
+    an answer from me, a fix, a sign-off), in the order it will happen, and ending with how long
+    until only my merge is left and the time that is:
+    `agents#30: Merge waits on CI, then sign-off. ETA 1h 43m (3:30 PM)`.
     The time follows Message timestamps, without naming its zone. Time waiting on my answer isn't
     counted: the ETA then runs from my giving it (`ETA 25m after your answer`).
-- `#133: Merge is yours.` when nothing is left but my approving the PR and merging it.
+- `agents#30: Merge is yours.` when nothing is left but my approving the PR and merging it.
 
-With several PRs open, one line each. The number says which PR the line is about, which a bare
-`Merge is yours.` doesn't when PRs open and merge every hour.
+With several PRs open, one line each. The repository and number say which PR the line is about,
+which a bare `Merge is yours.` doesn't when PRs open and merge every hour, and a bare `#30` doesn't
+when a project's own PRs and its submodules' are open at once.
 
 # Message timestamps
 
