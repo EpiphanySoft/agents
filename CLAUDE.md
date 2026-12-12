@@ -105,7 +105,8 @@ Once it is here and the project's `agents/` pin includes it, the project's own c
 Work in a repository goes into one open PR at a time, never spread across several: two PRs that
 touch the same file conflict, and their merges have to be done one by one. When new work comes up
 while a PR is open there, ask before starting it whether it goes into that PR or waits for its
-merge. A schedule I approve that runs several (`skills/review-triage`) is the exception.
+merge. It doesn't apply to a workflow of our own that runs several, such as stacking a series of
+PRs, or when a skill describes a more elaborate process (`skills/review-triage`'s schedule, say).
 
 # PR terms
 
