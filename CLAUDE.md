@@ -93,6 +93,20 @@ The adjacent `skills/relay` skill describes how to run one.
 - A relay runs only when I ask for one for that piece of work.
 - Choices that are mine, such as a walk thru's questions, stay with the coordinator, never an agent.
 
+# Rules that belong here
+
+This file and its skills hold the rules every project shares. When a project gains a rule of its own
+(a memory, or a rule in its `CLAUDE.md` or docs) that reads as general rather than about that
+project, tell me: it likely belongs here, and I decide whether it goes to this repository as a PR.
+Once it is here and the project's `agents/` pin includes it, the project's own copy is deleted.
+
+# One PR at a time
+
+Work in a repository goes into one open PR at a time, never spread across several: two PRs that
+touch the same file conflict, and their merges have to be done one by one. When new work comes up
+while a PR is open there, ask before starting it whether it goes into that PR or waits for its
+merge. A schedule I approve that runs several (`skills/review-triage`) is the exception.
+
 # PR terms
 
 "Confirm" and "cleanup" are what to do once a PR is merged; "confirm and cleanup" means both, in
