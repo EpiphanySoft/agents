@@ -1,0 +1,134 @@
+---
+name: pr-stack
+description: Stack pull requests so the owner's merges are mechanical. Use when several PRs are ready or being built at once (parallel agents, the owner away and merging in a batch on return), when a PR is to post on top of another open one, when the owner squashes the bottom PR of a stack and the next takes main in, or when setting up CI to pass a stacked PR's main merge at once. Covers when to stack, what a stacked PR may not do, its body and merge line, the merge loop and its tree check, confirm for a stacked PR, and the CI shortcut with its script.
+---
+
+# PR stack
+
+A **stack** is a series of open pull requests, each holding the one below it, so the owner can
+merge them one after another with no thought between: squash the bottom PR, the next takes main
+in mechanically, squash it, and so on. Its use is when PRs are ready faster than the owner merges
+them: agents building lanes side by side, or the owner away and merging in a batch on return.
+
+Squash is the only merge strategy, and branches take the target in with merge commits, never a
+rebase (`CLAUDE.md`, *PR terms*).
+
+## Stacking
+
+1. **The first PR to post is the bottom.** It branches from main as any PR does.
+2. **A PR is stacked on only once it is green.** The next PR to post merges the stack's current
+    tip (a merge commit) before it pushes for its PR: the tip is a green PR's head, never a branch
+    still being fixed. Any conflict is resolved then, by whoever coordinates the stack, while the
+    code is fresh. That is the one moment a stack's merges take thought.
+3. **No fixes to a PR once another stacks on it.** Its head is what the PRs above it hold. A
+    finding on it later (the owner's review, a bug) is fixed in a new PR at the stack's top.
+4. **Work built side by side** (parallel agents, each in its own worktree from main) joins the
+    stack only when it posts, in the order it becomes green. Which lane posts first decides the
+    merge order, not which started first.
+
+## A stacked PR
+
+- **Its body says what it stacks on** (`Stacked on #41`) and links a compare view of its own
+    changes, the tip below it to its head
+    (`https://github.com/<fork>/<repo>/compare/<below-branch>...<branch>`): until the PRs below it
+    land, its own page shows their changes too.
+- **Its merge line** (`CLAUDE.md`, *PR updates*) waits on the merges below it, in order:
+    `app#42: Merge waits on app#41's merge, then main merged in. ETA …`. The bottom PR alone is
+    `Merge is yours.`
+- **Its CI tests what will land**: its tree is the stack up to it, merged with main.
+
+## The merge loop
+
+The owner squashes the bottom PR. Then, for the next one:
+
+1. **Confirm and cleanup** of the squashed PR, as for any PR (`CLAUDE.md`, *PR terms*).
+2. **Main merged into the next PR**, with a merge commit:
+    `git merge <target remote>/main`. Where the next PR edits lines the squashed one added, the
+    merge conflicts; the next PR's side is right in every such hunk, as it holds the squashed
+    PR's work and its own on top.
+3. **The tree check:** the merge's tree must equal the next PR's tip before the merge
+    (`git rev-parse HEAD^{tree}` and `git rev-parse HEAD^1^{tree}`). Main gained only the
+    squash, whose changes the PR already held, so nothing else may change. A difference means
+    something else landed on main (another PR, a hotfix): stop and report it, with the files that
+    differ; it is a real merge, its CI runs in full, and the owner hears why.
+4. **Push it.** With the CI shortcut (below), its `check` passes in about a minute; without it,
+    the full run must pass before the owner can merge.
+5. **The next PR is the bottom.** Its merge line is now `Merge is yours.`, and the loop repeats
+    with the owner's next squash.
+
+## Confirm for a stacked PR
+
+Confirm works as for any PR: step 2 of the loop took main in after the squash below, so the last
+target commit the branch took in is that main, and the branch's diff from it is only its own work.
+Compare as `CLAUDE.md` says. A stacked PR squashed *without* main merged in first (never part of
+the loop) would hold the lower PR's changes in its diff from its merge-base; confirm it instead by
+its tree: `git merge-tree --write-tree <squash>^ <branch tip>` must name the squash's tree
+(`git rev-parse <squash>^{tree}`).
+
+## The CI shortcut
+
+A rule that requires a status check on a PR's head commit makes every main merge in the loop wait
+a full CI run, though the tree is one CI has passed. The shortcut passes such a run at once:
+
+- **Each passing PR run keeps the tree it tested**, `git rev-parse 'HEAD^{tree}'` of its checkout
+    (the PR merged into its base), as an artifact named `tested-tree` holding one file, `tree`.
+    A failed run keeps none, so a rerun after a failure (an empty commit, say) runs everything.
+- **The run's first job looks for its own tree** among the passing runs of the PR's head commit
+    and the head's parents: [`same_tree.py`](same_tree.py), standard library only, never failing
+    the run (any doubt answers `false`).
+- **Every other job is skipped when it answers `true`**, and the required check passes. A job that
+    others wait on can stay (a first job that only reads, say) where a test holds it first.
+- **Pushes to main always run in full**: what is built from them (a coverage site, a release)
+    needs the run.
+
+In a GitHub Actions workflow (the step's `fetch-depth` must reach the head's parents: the merge
+commit, its parents, and the head's):
+
+```yaml
+jobs:
+  changes:
+    permissions: { contents: read, actions: read }
+    outputs:
+      tree: ${{ steps.tested.outputs.tree }}
+      tested: ${{ steps.tested.outputs.tested }}
+    steps:
+      - uses: actions/checkout@<pinned>
+        with: { persist-credentials: false, fetch-depth: 3, submodules: true }
+      - id: tested
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then echo "tested=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          python3 agents/skills/pr-stack/same_tree.py "$tree" "$HEAD_SHA" "$GITHUB_OUTPUT"
+
+  tests:                      # and every other job that does the work
+    needs: changes
+    if: needs.changes.outputs.tested != 'true'
+
+  check:                      # the status the ruleset requires
+    needs: [changes, tests]
+    if: always()
+    steps:
+      - run: |
+          if [ "${{ needs.changes.result }}" = success ] && [ "${{ needs.changes.outputs.tested }}" = true ]; then exit 0; fi
+          # … the usual: every job passed …
+      - if: github.event_name == 'pull_request'
+        run: mkdir -p "$RUNNER_TEMP/tested" && echo "${{ needs.changes.outputs.tree }}" > "$RUNNER_TEMP/tested/tree"
+      - if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@<pinned>
+        with: { name: tested-tree, path: "${{ runner.temp }}/tested/tree", retention-days: 30 }
+```
+
+Found setting it up:
+
+- **The runs API's `status=success` filter left passing runs out.** The script asks for a commit's
+    runs and filters by `conclusion` itself.
+- **A fork's PR runs with a read-only token**, which can read the repository's runs and artifacts
+    (`actions: read`): the shortcut works for fork PRs.
+- **Prove it once set up:** after a green run, push an empty commit to the PR (same tree, new
+    head). Its run should pass in about a minute, its log naming the run it matched.
+
+The script's tests: `python -m pytest skills/pr-stack/test_same_tree.py`.

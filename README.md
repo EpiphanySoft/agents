@@ -8,3 +8,4 @@ Personal Claude configuration (`CLAUDE.md`, shared hooks, and the scripts), and 
 - `skills/review-triage`: what follows a review: its findings sorted, batched into work units and scheduled, and the schedule run.
 - `skills/pr-review`: a review of one open pull request against its requirements, posted on it as COMMENT reviews.
 - `skills/pr-respond`: the author's side of a pull request: answering its open comments by fixing, replying and pushing.
+- `skills/pr-stack`: pull requests stacked so the owner's merges are mechanical, and the CI shortcut that passes a stacked PR's main merge at once.
