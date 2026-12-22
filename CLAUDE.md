@@ -141,6 +141,9 @@ Check that the expected code (not commits) made it to the target branch.
     Z. Confirmed when the two diffs match:
     `git diff F G | git patch-id --stable` equals `git diff D Z | git patch-id --stable`.
     When the branch was up to date at the squash (no E or F), the files of G and Z also match exactly.
+- A stacked PR (`skills/pr-stack`) is confirmed the same way: it took main in after the squash of the
+    PR below it, so D is that main and its diff is only its own work. The skill says how to confirm
+    one squashed without that merge, by its tree.
 - Any other difference: stop, report it (with the files), and ask before cleanup.
 
 ## Cleanup
