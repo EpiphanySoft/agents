@@ -70,11 +70,12 @@ its tree: `git merge-tree --write-tree <squash>^ <branch tip>` must name the squ
 A rule that requires a status check on a PR's head commit makes every main merge in the loop wait
 a full CI run, though the tree is one CI has passed. The shortcut passes such a run at once:
 
-- **Each passing PR run keeps the tree it tested**, `git rev-parse 'HEAD^{tree}'` of its checkout
-    (the PR merged into its base), as an artifact named `tested-tree` holding one file, `tree`.
-    A failed run keeps none, so a rerun after a failure (an empty commit, say) runs everything.
-- **The run's first job looks for its own tree** among the passing runs of the PR's head commit
-    and the head's parents: [`same_tree.py`](same_tree.py), standard library only, never failing
+- **Each PR run whose required check passes keeps the tree it tested**, `git rev-parse 'HEAD^{tree}'`
+    of its checkout (the PR merged into its base), as an artifact named `tested-tree` holding one
+    file, `tree`. A failed check keeps none, so a rerun after a failure (an empty commit, say) runs
+    everything.
+- **The run's first job looks for its own tree** among the trees kept by the finished runs of the
+    PR's head commit and the head's parents, whatever each run's own conclusion: [`same_tree.py`](same_tree.py), standard library only, never failing
     the run (any doubt answers `false`).
 - **Every other job is skipped when it answers `true`**, and the required check passes. A job that
     others wait on can stay (a first job that only reads, say) where a test holds it first.
@@ -124,8 +125,11 @@ jobs:
 
 Found setting it up:
 
-- **The runs API's `status=success` filter left passing runs out.** The script asks for a commit's
-    runs and filters by `conclusion` itself.
+- **A run's conclusion isn't whether its check passed.** A run whose required check passed can
+    still read as failed: a job the check allows to be missing, such as a matrix leg given no runner
+    and cancelled, fails the run's own conclusion. So the script takes a commit's finished runs
+    whatever their conclusion, and lets the kept tree decide: only a run whose check passed keeps
+    one. (The runs API's `status=success` filter had left passing runs out as well.)
 - **A fork's PR runs with a read-only token**, which can read the repository's runs and artifacts
     (`actions: read`): the shortcut works for fork PRs.
 - **Prove it once set up:** after a green run, push an empty commit to the PR (same tree, new

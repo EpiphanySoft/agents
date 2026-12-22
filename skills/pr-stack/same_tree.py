@@ -44,12 +44,15 @@ def parents(head: str) -> list[str]:
 
 
 def passing_runs(repo: str, sha: str, workflow: str = WORKFLOW) -> list[str]:
-    """The workflow's passing runs of a commit, newest first. Filtered here by conclusion: the
-    API's own `status=success` filter has left passing runs out."""
+    """The workflow's finished runs of a commit, newest first, whatever their conclusion: a run
+    passed the required check if it kept its tree, which a failed check keeps none of, and a run's
+    own conclusion can read as failed though its check passed (a matrix leg given no runner,
+    cancelled, that the check allows). The API's own `status=success` filter has left passing runs
+    out too."""
     out = _run(
         "gh", "api", f"repos/{repo}/actions/runs?head_sha={sha}&per_page=50",
         "--jq",
-        f'.workflow_runs[] | select(.path == "{workflow}" and .conclusion == "success") | .id',
+        f'.workflow_runs[] | select(.path == "{workflow}" and .status == "completed") | .id',
     )  # fmt: skip
     return out.split()
 
