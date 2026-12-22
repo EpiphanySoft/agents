@@ -75,7 +75,7 @@ def test_the_workflow_and_artifact_named_are_the_ones_asked_for(tmp_path, monkey
     assert asked[0] == ("git", "rev-parse", "h^@")  # the parents, listed first
     assert asked[1] == ("gh", "api", "repos/o/r/actions/runs?head_sha=h&per_page=50", "--jq",
                         '.workflow_runs[] | select(.path == ".github/workflows/ci.yml" and '
-                        '.conclusion == "success") | .id')  # fmt: skip
+                        '.status == "completed") | .id')  # fmt: skip
     assert asked[2][:6] == ("gh", "run", "download", "11", "-R", "o/r")
     assert asked[2][6:8] == ("-n", "x")
 
