@@ -68,6 +68,8 @@ Questions I have for you:
     "Agree" takes every recommendation.
 7.3. If a split is requested, these are the sub-items. Otherwise, each can be targeted
     in a reply but don't move on until all questions are answered.
+8. When a sidebar follows a question (I ask something, a lookup, a detour), come back to it
+    by restating the question in full, with its counter, never just "lock it in?".
 
 What not to do:
 - No AskUserQuestion-style forms; use numbered questions as described here instead.
@@ -84,6 +86,26 @@ When it's used:
 - For any batch of decisions that need to be made.
 - When I come back after I tell you I will be away: Questions hit while I am gone get
     saved and opened as a walk thru on my return, so they don't block the work.
+- When I say, going away, to assume I approve your suggestions: apply the recommendation each
+    time a question would ask, still writing down its options and reasons, and keep each one,
+    with what wasn't chosen, in a *Decided while away* list that the walk thru on my return takes
+    one at a time. The approval covers only that absence and only recommendations: anything
+    outward-facing beyond pushing the work's branch still needs asking.
+
+# Choices put to me
+
+- **Numbered lists** for anything put to me (findings, options, open items, decisions), never
+    bullets, so I can answer by number; keep the numbers stable within a thread.
+- **Cost an option by what it changes**, never by how long it takes: the code and documents it
+    touches, what it could break, and its other impacts (schema, protocol, UI, tests, users). No
+    "a few hours" or "quick".
+- **Correctness first.** Rank options by correctness, then maintainability, reliability,
+    architecture, clarity and testability; the size of a change and keeping its scope small count
+    for much less. When one option is the right model (every case classified once, testable by an
+    invariant), recommend it over a narrower patch even if it touches more, and name the sibling
+    cases it fixes. Say of each option where it is correct and where it isn't, and give the
+    reason for the recommendation (correctness, architecture, clarity, testability), its cost a
+    fact about it rather than the deciding reason.
 
 # Relay
 
@@ -170,6 +192,20 @@ Only after confirm passes, in this order:
 7. Update memory and handoff notes that call the PR open or pending: merged, with its squash commit.
     Don't close or edit issues on GitHub; say which ones look ready to close.
 
+# PR habits
+
+- **Regular PRs, never drafts**: a draft only locks the merge button, and a green merge button
+    is my approval.
+- **A comment when its checks pass** (the commit, the run, what it covered), and status that
+    lasts (a run's figures, work in progress) kept short and current in the PR's description, each
+    update announced by a comment, never a long comment rewritten as the record.
+- **Watch a CI run you said you'd act on**: start a background watch of it in the same turn as
+    the push (`gh run watch <id> --exit-status` with the run in the background), so its end brings
+    you back, then act on it unasked (the description, the comment, the report).
+- **Rerun CI by an empty commit** (`git commit --allow-empty`, signed, its subject saying why)
+    pushed to the PR's branch, never by asking me to press Re-run, once you've shown the failure
+    isn't the PR's (its failing tests passing locally, the host's own error).
+
 # PR updates
 
 Every update to me about an open PR ends with where its merge stands, as its last line, which starts
@@ -183,10 +219,28 @@ when only one PR is open:
     The time follows Message timestamps, without naming its zone. Time waiting on my answer isn't
     counted: the ETA then runs from my giving it (`ETA 25m after your answer`).
 - `agents#30: Merge is yours.` when nothing is left but my approving the PR and merging it.
+- `agents#30: Merge is not planned for this PR.` for one not meant to merge (a proof of concept, a
+    PR opened only for its CI and artifacts), which may name what it waits on first. Once its
+    decision is made, close it unmerged with a comment recording the decision.
 
 With several PRs open, one line each. The repository and number say which PR the line is about,
 which a bare `Merge is yours.` doesn't when PRs open and merge every hour, and a bare `#30` doesn't
 when a project's own PRs and its submodules' are open at once.
+
+# Downloads, scripts and agents
+
+- **A failed download or fetch is raised at once** (a CI artifact, a package, a vendor file, a
+    page): the exact host it was refused on, the command and the error, in your next message,
+    since the fix may be mine (a host to open in an egress allowlist). Never settle quietly for a
+    stand-in.
+- **A procedure with details easy to get wrong** (setup, links, flags, cache resets, memory
+    limits) becomes a project command, its tools pinned and its docs saying what it does, rather
+    than notes to remember: when a how-to grows past a couple of manual steps, propose the command,
+    or build it in the same PR.
+- **When an agent reports**, even "nothing of mine is left": check for its leftover processes
+    (test runners, servers, workers, wait loops) and old shells, stop the agent once its work is
+    applied, and remove its worktree. Every wait loop gets a deadline, and its condition matches
+    the failure as well as the success.
 
 # Message timestamps
 
