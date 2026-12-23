@@ -42,18 +42,28 @@ rebase (`CLAUDE.md`, *PR terms*).
 The owner squashes the bottom PR. Then, for the next one:
 
 1. **Confirm and cleanup** of the squashed PR, as for any PR (`CLAUDE.md`, *PR terms*).
-2. **Main merged into the next PR**, with a merge commit:
-    `git merge <target remote>/main`. Where the next PR edits lines the squashed one added, the
-    merge conflicts; the next PR's side is right in every such hunk, as it holds the squashed
-    PR's work and its own on top.
-3. **The tree check:** the merge's tree must equal the next PR's tip before the merge
-    (`git rev-parse HEAD^{tree}` and `git rev-parse HEAD^1^{tree}`). Main gained only the
-    squash, whose changes the PR already held, so nothing else may change. A difference means
-    something else landed on main (another PR, a hotfix): stop and report it, with the files that
-    differ; it is a real merge, its CI runs in full, and the owner hears why.
-4. **Push it.** With the CI shortcut (below), its `check` passes in about a minute; without it,
-    the full run must pass before the owner can merge.
-5. **The next PR is the bottom.** Its merge line is now `Merge is yours.`, and the loop repeats
+2. **Main merged into the next PR**, with a merge commit, not yet committed:
+    `git merge --no-commit --no-ff <target remote>/main`. Git can get this merge wrong with or
+    without a conflict. After a squash, the merge base is the target as it was before the stack,
+    so the squash looks like a change of main's own, and a change the next PR made on top of the
+    squashed PR's work looks like a second one. Where they touch the same lines, the merge
+    conflicts; where they don't, git applies both, silently: a function the next PR rewrote can
+    come back defined twice, the old one last, or code the next PR removed can come back.
+3. **What main gained:** every commit on main since the next PR last took it in must be the
+    squash of a PR below it in the stack (each PR's merge commit, `gh pr view <n> --json
+    mergeCommit`). Anything else (another PR, a hotfix) makes this a real merge: stop and report
+    it, with the files that differ; its CI runs in full, and the owner hears why.
+4. **The tree check:** when main gained only those squashes, the next PR already holds all of
+    their work and its own on top, so the merge's tree is the next PR's tip's tree, whole, not
+    only in the hunks that conflicted. Take it (`git read-tree --reset -u <tip>`), check
+    `git write-tree` equals `git rev-parse <tip>^{tree}`, and commit. Say in the PR which files
+    git merged differently from the tip, with or without a conflict.
+5. **Push it.** With the CI shortcut (below), its `check` passes in about a minute; without it,
+    the full run must pass before the owner can merge. Another required workflow with no
+    shortcut of its own (an image build, say) still runs in full: the PR is ready once its merge
+    state is clean (`gh pr view <n> --json mergeStateStatus` reads `CLEAN`), not once `check`
+    passes.
+6. **The next PR is the bottom.** Its merge line is now `Merge is yours.`, and the loop repeats
     with the owner's next squash.
 
 ## Confirm for a stacked PR
