@@ -38,6 +38,11 @@ rebase (`CLAUDE.md`, *PR terms*).
     `app#42: Merge waits on app#41's merge, then main merged in. ETA …`. The bottom PR alone is
     `Merge is yours.`
 - **Its CI tests what will land**: its tree is the stack up to it, merged with main.
+- **Its coverage gaps go to the top.** Changed lines a stacked PR's CI finds unreached don't
+    hold the stack for a coverage round of their own: they're listed, and a coverage PR at the
+    top of the stack tests them all, confirming each reached before it posts. Anything that turns
+    CI red is fixed on the PR it's on, which is always the top: nothing is stacked on a PR until
+    it's green, and nothing lands on main while the stack is built and merged.
 
 ## The merge loop
 
@@ -60,11 +65,12 @@ The owner squashes the bottom PR. Then, for the next one:
     only in the hunks that conflicted. Take it (`git read-tree --reset -u <tip>`), check
     `git write-tree` equals `git rev-parse <tip>^{tree}`, and commit. Say in the PR which files
     git merged differently from the tip, with or without a conflict.
-5. **Push it.** With the CI shortcut (below), its `check` passes in about a minute; without it,
-    the full run must pass before the owner can merge. Another required workflow with no
-    shortcut of its own (an image build, say) still runs in full: the PR is ready once its merge
-    state is clean (`gh pr view <n> --json mergeStateStatus` reads `CLEAN`), not once `check`
-    passes.
+5. **Push it.** Every workflow a stacked PR runs takes the CI shortcut (below), its image
+    builds and smoke tests among them: the same tree builds the same thing, and a workflow
+    without it runs in full at each step of the loop, where it is the one thing that could still
+    turn a stacked PR red. With it, the merge passes in about a minute. The PR is ready once its
+    merge state is clean (`gh pr view <n> --json mergeStateStatus` reads `CLEAN`), not once one
+    workflow passes.
 6. **The next PR is the bottom.** Its merge line is now `Merge is yours.`, and the loop repeats
     with the owner's next squash.
 
