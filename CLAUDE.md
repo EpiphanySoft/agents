@@ -247,8 +247,9 @@ when a project's own PRs and its submodules' are open at once.
 When the machine runs other projects' sessions too:
 
 - **A footprint the owner names.** Keep a project's footprint (this session, its agents, their
-    builds) within the memory budget the owner gives it, with as many agents at once as the owner
-    allows. When none is named, ask before starting a second agent.
+    builds) within the memory and disk budgets the owner gives it, with as many agents at once as
+    the owner allows. When none is named, ask before starting a second agent. Build output counts
+    toward the disk budget: clear old builds, and mind large downloads.
 - **Heavy work goes to CI**, on a fork's branch where there is one: full builds, end-to-end tests,
     containers, coverage. Locally run only quick checks (the formatter, one crate's unit tests, a
     lint), and say so in every agent's brief.
@@ -258,6 +259,29 @@ When the machine runs other projects' sessions too:
 - **Scratch files go in a folder of your own** (`mktemp -d`), deleted when done. Never delete a
     folder's contents you didn't create: a session's scratchpad is shared with its agents, and an
     agent's cleanup of it removed the coordinator's watch log and PR body.
+
+# Agents that don't stop
+
+An agent stopped on a confirmation prompt does nothing until I answer it, and while I'm away that
+can be the whole night. Bypass mode doesn't prevent every prompt: some checks still ask (or block)
+outside the session's working directories and on some command forms. So that agents never wait:
+
+- **Lanes work inside the repository.** A lane's worktree goes under `.claude/worktrees/<lane>`
+    (the Agent tool's worktree isolation, or `git worktree add`), excluded from git, never in a
+    folder beside the repository.
+- **A folder outside that the work needs** (`/tmp`, for `mktemp -d`) is listed in the project's
+    `.claude/settings.local.json`, under `permissions.additionalDirectories`, before the agent
+    starts, and taken out once nothing uses it.
+- **Commands in forms no check stops:** a path from a variable quoted with a guard
+    (`rm -f "${dir:?}"/*`, never `rm -f $dir/*`), and absolute paths or `git -C` rather than a
+    `cd` out of the working directories in a compound command.
+- **The brief says what the agent may do without asking**, within *A shared machine*'s budgets:
+    local runs, a tool installed in its own folder, downloads. What is outward-facing beyond
+    pushing its branch stays the coordinator's.
+- **A question doesn't stop the agent.** It carries on with its recommendation, and reports the
+    question with its options for the coordinator, who keeps it for my walk thru when I'm away.
+- **A prompt that comes anyway** is reported with the command or path it named, so its cause can
+    be fixed here.
 
 # Message timestamps
 
