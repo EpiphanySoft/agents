@@ -242,6 +242,23 @@ when a project's own PRs and its submodules' are open at once.
     applied, and remove its worktree. Every wait loop gets a deadline, and its condition matches
     the failure as well as the success.
 
+# A shared machine
+
+When the machine runs other projects' sessions too:
+
+- **A footprint the owner names.** Keep a project's footprint (this session, its agents, their
+    builds) within the memory budget the owner gives it, with as many agents at once as the owner
+    allows. When none is named, ask before starting a second agent.
+- **Heavy work goes to CI**, on a fork's branch where there is one: full builds, end-to-end tests,
+    containers, coverage. Locally run only quick checks (the formatter, one crate's unit tests, a
+    lint), and say so in every agent's brief.
+- **Poll slowly.** Watch a CI run with `gh run watch <id> --interval 120` (never under 60), in the
+    background, one watch per run. A fast poll from several sessions runs out the API's rate limit
+    for all of them.
+- **Scratch files go in a folder of your own** (`mktemp -d`), deleted when done. Never delete a
+    folder's contents you didn't create: a session's scratchpad is shared with its agents, and an
+    agent's cleanup of it removed the coordinator's watch log and PR body.
+
 # Message timestamps
 
 A hook in `$CLAUDE_CONFIG_DIR/settings.json` adds `Now (Chicago): Oct 29, 8:10 AM` after every prompt

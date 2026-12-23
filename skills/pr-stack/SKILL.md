@@ -24,7 +24,9 @@ rebase (`CLAUDE.md`, *PR terms*).
     finding on it later (the owner's review, a bug) is fixed in a new PR at the stack's top.
 4. **Work built side by side** (parallel agents, each in its own worktree from main) joins the
     stack only when it posts, in the order it becomes green. Which lane posts first decides the
-    merge order, not which started first.
+    merge order, not which started first. "Green first" is the lane's own work, green on its own
+    base. A lane may merge a tip still in CI to get ready (and merges again if that tip gets a
+    fix); it opens its PR only once that tip is green.
 
 ## A stacked PR
 
