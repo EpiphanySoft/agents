@@ -62,5 +62,7 @@ someone answers it (`CLAUDE.md`, *Agents that don't stop*):
     several lines.
 - No `sleep` chained before other commands, and no long pipes around `git`: write its output to a
     file and read that in a separate command.
+- `git` runs alone, as its own command: never chained (`…; echo $?`) or inside `$(…)`. Its exit
+    status is the tool's result; a listing to loop over goes to a file first.
 
 The machine is shared. Leave no process running when you finish.
