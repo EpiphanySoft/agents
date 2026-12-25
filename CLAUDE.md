@@ -250,6 +250,11 @@ When the machine runs other projects' sessions too:
     builds) within the memory and disk budgets the owner gives it, with as many agents at once as
     the owner allows. When none is named, ask before starting a second agent. Build output counts
     toward the disk budget: clear old builds, and mind large downloads.
+- **Parallel work has no fixed count.** When I ask for parallel work, the number of agents is set
+    by two limits, not a number: conflicts between their work products (the files they would
+    change together) and the machine's load. Heavy work goes to CI; local heavy work (browser
+    runs, load tests) limits how many agents do that kind of work at once. More than five at once
+    is fine, but say so while planning.
 - **Heavy work goes to CI**, on a fork's branch where there is one: full builds, end-to-end tests,
     containers, coverage. Locally run only quick checks (the formatter, one crate's unit tests, a
     lint), and say so in every agent's brief.
@@ -290,6 +295,10 @@ outside the session's working directories and on some command forms. So that age
         a deadline.
     - No long pipes around `git` (`git diff … | grep … | awk …`): write the output to a file, then
         read it in a separate command.
+    - `git` runs alone, as its own command: not chained with others (`git push > f 2>&1; echo $?;
+        cat f`, `git -C … commit -F …; echo exit $?`), and not inside a command substitution
+        (`for f in $(git diff --name-only …)`). Its exit status is the tool's own result, never an
+        `echo $?`; a listing to loop over goes to a file, and the loop runs as a separate command.
 - **The brief names these forms.** An agent's brief lists the command forms above outright, not
     only a pointer to this file: an agent that only skims here used them, and sat five hours on
     the prompt one raised.
