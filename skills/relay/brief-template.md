@@ -50,4 +50,17 @@ to the outcomes the counts below name.>
 3. Your final message to the coordinator: the commit's hash, the counts and the doubts. Keep it
     short; the progress file holds the detail.
 
+## Commands that never wait on a prompt
+
+A check that can't tell where a command reaches asks, or refuses it, and a prompt holds you until
+someone answers it (`CLAUDE.md`, *Agents that don't stop*):
+
+- A path from a variable is quoted with a guard: `rm -f "${dir:?}"/*`, never `rm -f $dir/*`.
+- Absolute paths, or `git -C <absolute path>`: no `cd` chains, no `../..` climbs, no computed paths.
+- A script of more than one line goes in a file under your `temp/` folder, written with the file
+    tool, then runs as one plain command. Never a heredoc into an interpreter or `python -c` with
+    several lines.
+- No `sleep` chained before other commands, and no long pipes around `git`: write its output to a
+    file and read that in a separate command.
+
 The machine is shared. Leave no process running when you finish.
