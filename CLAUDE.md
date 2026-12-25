@@ -242,6 +242,18 @@ when a project's own PRs and its submodules' are open at once.
     applied, and remove its worktree. Every wait loop gets a deadline, and its condition matches
     the failure as well as the success.
 
+# Waits in tests
+
+- **A test waits on the condition, event or state it needs to get past**, each wait with a
+    deadline, never on a length of time: a fixed sleep is a guess at how long something takes, and
+    a slower moment (a busy machine, a VM, CI) breaks it.
+- **A wait's deadline is generous**: far past how long the thing usually takes. A slow pass costs
+    little, and shows in the run's time where it can be looked into; a failure from a deadline set
+    too close is a flaky test, which costs far more.
+- **A fixed sleep stands only where the test checks that something does *not* happen** or that
+    nothing changes, and the test says so where it sleeps.
+- **A wait that runs out fails, naming what it waited for.**
+
 # A shared machine
 
 When the machine runs other projects' sessions too:
