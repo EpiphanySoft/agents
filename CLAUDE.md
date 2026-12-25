@@ -277,9 +277,22 @@ outside the session's working directories and on some command forms. So that age
 - **A folder outside that the work needs anyway** is listed in the project's
     `.claude/settings.local.json`, under `permissions.additionalDirectories`, before the agent
     starts, and taken out once nothing uses it.
-- **Commands in forms no check stops:** a path from a variable quoted with a guard
-    (`rm -f "${dir:?}"/*`, never `rm -f $dir/*`), and absolute paths or `git -C` rather than a
-    `cd` out of the working directories in a compound command.
+- **Commands in forms no check stops.** A check that can't tell where a command reaches asks, or
+    refuses it outright, so each command is one a reader can follow:
+    - A path from a variable is quoted with a guard (`rm -f "${dir:?}"/*`, never `rm -f $dir/*`).
+    - Paths are absolute, or `git -C <absolute path>`, never a `cd` out of the working directories
+        in a compound command, a relative `../..` climb, or a path computed in the command.
+    - A script of more than one line is written to a file in the agent's `temp/` folder with the
+        file tool, then run as one plain command (`python3 /abs/temp/tmp.x/edit.py`). Never a
+        heredoc into an interpreter, `python -c` with a script of several lines, or a `cd` chain
+        before either.
+    - No `sleep` chained before other commands: a wait is a background command or a monitor with
+        a deadline.
+    - No long pipes around `git` (`git diff … | grep … | awk …`): write the output to a file, then
+        read it in a separate command.
+- **The brief names these forms.** An agent's brief lists the command forms above outright, not
+    only a pointer to this file: an agent that only skims here used them, and sat five hours on
+    the prompt one raised.
 - **The brief says what the agent may do without asking**, within *A shared machine*'s budgets:
     local runs, a tool installed in its own folder, downloads. What is outward-facing beyond
     pushing its branch stays the coordinator's.
