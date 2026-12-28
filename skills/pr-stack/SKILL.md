@@ -1,6 +1,6 @@
 ---
 name: pr-stack
-description: Stack pull requests so the owner's merges are mechanical. Use when several PRs are ready or being built at once (parallel agents, the owner away and merging in a batch on return), when a PR is to post on top of another open one, when the owner squashes the bottom PR of a stack and the next takes main in, or when setting up CI to pass a stacked PR's main merge at once. Covers when to stack, what a stacked PR may not do, its body and merge line, the merge loop and its tree check, confirm for a stacked PR, and the CI shortcut with its script.
+description: Stack pull requests so the owner's merges are mechanical. Use when several PRs are ready or being built at once (parallel agents, the owner away and merging in a batch on return), when a PR is to post on top of another open one, when the owner squashes the bottom PR of a stack and the next takes main in, or when setting up CI to pass a stacked PR's main merge at once. Covers when to stack, what a stacked PR may not do, its body and merge line, questions answered by recommendation and kept for the owner's review without holding a PR, the merge loop and its tree check, confirm for a stacked PR, and the CI shortcut with its script.
 ---
 
 # PR stack
@@ -43,6 +43,27 @@ rebase (`CLAUDE.md`, *PR terms*).
     top of the stack tests them all, confirming each reached before it posts. Anything that turns
     CI red is fixed on the PR it's on, which is always the top: nothing is stacked on a PR until
     it's green, and nothing lands on main while the stack is built and merged.
+
+## Questions don't wait
+
+A stack usually runs unattended, so a question that comes up never stops or delays a PR, attended
+or not. The coordinator answers it with its recommendation (every question carries one) and adds it
+to the stack's **decisions to review**: a file in the project's `temp/` that outlives the session,
+each entry with the question, its options, the answer applied, and the commit or PR that applied
+it. Each entry's options mark the one built, `(as built)`: the one that needs no further change.
+Every status message about the stack's PRs says how many wait, on its own line just before the
+merge lines: `12 decisions pending review`. A merge line never waits on them: a PR that is built
+and green is `Merge is yours.`
+
+- **Left out of the list:** questions about the PR process's own mechanics (which PR a change goes
+    into), and decisions with no bearing on what lands (a change made and reverted within the
+    stack).
+- **The review.** The owner may walk thru the list at any time (`CLAUDE.md`, *Walk thru*). A
+    different answer is a change at the top of the stack its PR is in (the PR itself, if nothing
+    stacks on it). While that top is still being built, the change goes into it; once its CI is
+    green, the coordinator asks whether the change goes into that PR or a new one on top.
+- **Not a question of this kind:** an outward-facing action beyond pushing the work's branch (a
+    release, an install on the machine, a message to someone) is still asked, and waits.
 
 ## The merge loop
 
