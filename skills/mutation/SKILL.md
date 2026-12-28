@@ -185,6 +185,14 @@ diffs no longer match it.
 - Every step's pull request lists the modules it makes stale, or says none.
 - A stale module runs again before anyone works from its survivors.
 - A change to tests alone leaves the outcomes standing, unless it removes or weakens a test.
+- **A deleted module** leaves the records in the change that deletes it: its name, content and
+    counts in each of its area's records (the area's totals less its own), its survivors and its
+    catchers. No run can mutate it again, and a record names the modules as they are. Its tests'
+    cases move with the code they tested, and the area's other outcomes stand.
+- **A module that loses functions but stays** is stale like any changed module: its records keep
+    the removed functions' outcomes until its next run rewrites them, which is the round's closing
+    run unless someone works from its survivors first. Pruning them by hand would mean guessing
+    which changes were theirs.
 
 ## Settling a survivor
 
