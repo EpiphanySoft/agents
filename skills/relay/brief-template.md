@@ -20,7 +20,7 @@ to the outcomes the counts below name.>
 1. **<Outcome>**: <what to do>.
 2. **<Outcome>**: <what to list, with one line saying why>.
 
-<Hints that apply to many items, such as "one test per behaviour, not one per item".>
+<Hints that apply to many items, such as "one test per behavior, not one per item".>
 
 ## What you may change
 

@@ -351,7 +351,7 @@ class Sweep:
         owner, name = config["repo"].split("/")
         out = run(["gh", "api", "graphql", "--paginate", "-f", f"query={OPEN_ISSUES_QUERY}",
                    "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"label={label}"],
-                  f"gh api graphql (the open issues labelled {label})")
+                  f"gh api graphql (the open issues labeled {label})")
         anchors = [{"number": node["number"], "title": node["title"]}
                    for page in json_values(out)
                    for node in page["data"]["repository"]["issues"]["nodes"]
@@ -377,7 +377,7 @@ class Sweep:
             return matches, None
         anchor = f"#{self.anchor['number']}"
         if not matches:
-            return None, (f"area {area}: no open sub-issue of the anchor {anchor} is labelled "
+            return None, (f"area {area}: no open sub-issue of the anchor {anchor} is labeled "
                           f"{label}; Planning makes the steps")
         ends = [PART_SUFFIX.search(s["title"]) for s in matches]
         if all(ends) and len({(s["title"][:m.start()], m.group(2))
@@ -386,7 +386,7 @@ class Sweep:
             return [s for _, s in sorted(zip((int(m.group(1)) for m in ends), matches),
                                          key=lambda pair: pair[0])], None
         return None, (f"area {area}: {len(matches)} open sub-issues of the anchor {anchor} are "
-                      "labelled " + label + " (" + ", ".join(f"#{i['number']}" for i in matches)
+                      "labeled " + label + " (" + ", ".join(f"#{i['number']}" for i in matches)
                       + "), and they are not one step's parts, titled alike and ending \"(1 of "
                       "2)\", \"(2 of 2)\"; an area has one step, and `file_review.py split` "
                       "makes its parts, or finishes them")

@@ -136,7 +136,7 @@ def sweep_issues(config):
     label = fr.sweep_label(config)
     out = fr.run(["gh", "api", "graphql", "--paginate", "-f", f"query={ISSUES_QUERY}",
                   "-f", f"owner={owner}", "-f", f"name={name}", "-f", f"label={label}"],
-                 f"gh api graphql (the issues labelled {label})")
+                 f"gh api graphql (the issues labeled {label})")
     return [{"number": n["number"], "title": n["title"], "body": n.get("body") or "",
              "state": n["state"].lower(), "parent": (n.get("parent") or {}).get("number"),
              "labels": [x["name"] for x in n["labels"]["nodes"]],

@@ -172,7 +172,7 @@ the other options would change. The coordinator rewrites the record once the own
     - It leaves what the requirements ask as it is, or corrects their text without changing what
         they ask: a stale reference, a wrong name.
 
-    A choice between two ways to get the same behaviour is the implementer's.
+    A choice between two ways to get the same behavior is the implementer's.
 - **A choice is the owner's** when the stated remedy adds a control, a dialog, a setting or a screen
     that no requirement describes; when it changes what a requirement asks; when the finding gives
     no remedy it prefers, or says in its own words that the choice is the owner's; when it waits on
@@ -231,7 +231,7 @@ The schedule is only as stable as the decisions under it.
 - **Grouped.** Choices that turn on the same rule are one item, so one answer settles several
     findings. Small choices on Low findings (change the code or change the wording) come as one
     list with the recommended pick for each. The owner can split any item.
-- **Labelled while they wait.** When the sort ends the coordinator gives each finding sorted as a
+- **Labeled while they wait.** When the sort ends the coordinator gives each finding sorted as a
     `choice` the `refine` label, so the repository shows what waits on the owner.
 - **Recorded.** After the walk thru's final approval, each decision goes on its finding as a
     comment and the `refine` label comes off. The coordinator writes the finding's record anew, as
@@ -418,7 +418,7 @@ These are standing rules. None of them stops a unit to ask.
 
 | What comes up | What the unit does |
 |---|---|
-| **A finding won't reproduce** | A tests-only commit shows the behaviour is right. The evidence goes on the issue, the finding gets `dismiss`, and it leaves the unit's "Closes" lines. The owner closes it, or says the point stands. |
+| **A finding won't reproduce** | A tests-only commit shows the behavior is right. The evidence goes on the issue, the finding gets `dismiss`, and it leaves the unit's "Closes" lines. The owner closes it, or says the point stands. |
 | **The stated remedy is wrong, or an alternative fits better** | The implementer picks, and says so in the commit and on the issue, when the sort's rule would call the finding ready with what was picked (*Sort*, "Judged from the stated remedy"). Otherwise the finding gets `refine`. |
 | **A new finding** | It is always filed as an issue under its step, with the sweep and area labels. It is fixed in this unit only when it is small and in the unit's own files; otherwise the schedule takes it in. A High one is reported to the owner at once. |
 | **Something new for the owner** | A finding's own choice makes it `refine`. Anything else, a wider rule or something no finding covers, is a new question issue under its step (`file_review.py question`). |

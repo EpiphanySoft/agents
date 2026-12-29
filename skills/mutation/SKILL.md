@@ -213,7 +213,7 @@ Read every survivor, by function and line, and settle it one of three ways.
     events.sort(key=lambda e: e[:4])  # pragma: no mutate
     ```
 
-    mutmut honours a mark only at the end of a statement's first line, never inside brackets; a
+    mutmut honors a mark only at the end of a statement's first line, never inside brackets; a
     statement spread over lines takes `# pragma: no mutate start` and `# pragma: no mutate end`
     around it. A mark silences every change on its statement, the caught ones too: where its other
     changes are caught, leave it unmarked and list the survivor as an **equivalent** in the area's
