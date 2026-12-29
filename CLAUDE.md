@@ -322,6 +322,13 @@ outside the session's working directories and on some command forms. So that age
 - **A prompt that comes anyway** is reported with the command or path it named, so its cause can
     be fixed here.
 
+# Spelling
+
+Write US English everywhere: code and its identifiers, comments, documents, commit messages, PRs,
+issues and messages to me ("color", "behavior", "center", "labeled", "initialize"). The one
+exception is "cancelled" and "cancelling", which are common in US use too. Other software's names
+stay as they are spelled (an API's `ERROR_CANCELLED`, a product's own name).
+
 # Message timestamps
 
 A hook in `$CLAUDE_CONFIG_DIR/settings.json` adds `Now (Chicago): Oct 29, 8:10 AM` after every prompt

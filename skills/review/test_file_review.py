@@ -457,7 +457,7 @@ class FileReviewTest(unittest.TestCase):
         self.assertEqual(self.posting_calls(), [])
 
     def test_the_parent_is_the_one_open_step_of_the_area_under_the_anchor(self):
-        # #42 is found among the issues labelled area:core: #46 is another sweep's, #47 is closed,
+        # #42 is found among the issues labeled area:core: #46 is another sweep's, #47 is closed,
         # #44 and #45 are a step's sub-issues, #48 is no sub-issue of the anchor.
         self.run_script("dry-run")
         self.assertIn("- parent: #42 CR1.1 core\n", self.dry_run_text())
@@ -470,12 +470,12 @@ class FileReviewTest(unittest.TestCase):
     def test_no_step_for_an_area_fails_the_dry_run(self):
         self.edit_store(lambda s: s["issues"].remove(next(i for i in s["issues"]
                                                           if i["number"] == 43)))
-        self.no_parent("area docs: no open sub-issue of the anchor #41 is labelled area:docs")
+        self.no_parent("area docs: no open sub-issue of the anchor #41 is labeled area:docs")
 
     def test_two_steps_for_an_area_fail_the_dry_run_naming_them(self):
         self.edit_store(lambda s: s["issues"].append(
             dict(self.seeded(42), number=49, id=7049, title="CR1.3 core again")))
-        self.no_parent("area core: 2 open sub-issues of the anchor #41 are labelled area:core "
+        self.no_parent("area core: 2 open sub-issues of the anchor #41 are labeled area:core "
                        "(#42, #49)")
 
     def test_the_anchor_is_the_one_open_issue_of_the_sweep_with_no_parent(self):
@@ -1299,7 +1299,7 @@ class SplitTest(unittest.TestCase):
             else:
                 # Under the anchor and half titled, the two are not yet one step's parts.
                 self.assertEqual(done.returncode, 1, (env, done.stderr))
-                self.assertIn(f"area core: 2 open sub-issues of the anchor #41 are labelled "
+                self.assertIn(f"area core: 2 open sub-issues of the anchor #41 are labeled "
                               f"area:core (#42, #{self.part(2)['number']}), and they are not one "
                               "step's parts", self.dry_run_text(), env)
             done = self.split("core", "2")
@@ -1732,7 +1732,7 @@ class PrReviewTest(unittest.TestCase):
         done = self.pr("file", "74", "P1-4")
         self.assertEqual(done.returncode, 2)
         self.assertIn("no parent for P1-4: area docs: no open sub-issue of the anchor #46 is "
-                      "labelled area:docs", done.stderr)
+                      "labeled area:docs", done.stderr)
         self.assertEqual(len(self.posts()), 1)
 
     # ---- the gates ----

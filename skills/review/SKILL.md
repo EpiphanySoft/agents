@@ -133,7 +133,7 @@ for unit 7's twelfth. A finding's lasting id is its issue's number, given when i
 1. **Start from the work pad.** Read `log.md`, the brief for the piece, and only the files it names.
     Never rely on another session's memory.
 2. **Write as you go.** Each claim goes into the work pad when it is made, not at the end, so a long
-    session that is summarised loses nothing.
+    session that is summarized loses nothing.
 3. **Read whole what you judge; search for the rest.** The sections and code a piece reviews are read
     whole. A search agent may locate callers or uses elsewhere, but its excerpts are never the
     evidence for a claim.
@@ -200,7 +200,7 @@ One session per document group, each reading its group whole. Each looks for:
 
 - contradictions within the group;
 - terms used other than the glossary defines them;
-- behaviour named and never specified (a candidate gap);
+- behavior named and never specified (a candidate gap);
 - the same thing specified twice, differently;
 - references to removed or renumbered items;
 - the project's documented rules the documents break;
@@ -218,7 +218,7 @@ session.
 
 ## Doc Rulings
 
-A High claim from Doc Review that two documents disagree on behaviour the code will be checked
+A High claim from Doc Review that two documents disagree on behavior the code will be checked
 against is decided before the units that depend on it, in a walk thru (the shared `CLAUDE.md` rule).
 The decision is the finding's agreed resolution: written to `decisions.md` after the walk thru's
 final approval, given to the briefs that judge code against it, and carried onto the finding's issue
@@ -326,7 +326,7 @@ question label: that one is a question issue's alone. Confirmations and decision
     decides it.
 - **Unattended.** Every question is filed as an issue with the project's question label, written as a
     walk-thru item (the question, the options, the recommendation), and walked thru on the owner's
-    return. It is labelled and placed like the claim that raised it: the sweep label and the claim's
+    return. It is labeled and placed like the claim that raised it: the sweep label and the claim's
     area label, a sub-issue of that area's step, titled like a finding (`CR1.1-3 Question: ...`; its
     body and marker name the review). A question about the review itself (Planning's, say) goes under
     the anchor.

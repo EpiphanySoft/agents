@@ -66,12 +66,12 @@ it would make and makes nothing; `plan` makes it:
     labels, or 1, and `plan` makes the label `sweep:<prefix><N>` (`gh label create`). A label that
     exists already when it is made stops the run. When the highest label's sweep has no anchor yet (a
     plan that stopped after making its label), `plan` finishes that one instead of starting another.
-3. **The anchor**: an issue titled `<prefix><N> Code review` ("CR1 Code review"), labelled with the
+3. **The anchor**: an issue titled `<prefix><N> Code review` ("CR1 Code review"), labeled with the
     sweep label and `labels`, no area label, its body listing the steps and ending
     `<!-- review CR1 anchor -->`. It is the review's own step: the summary is a comment on it, and a
     question about the review, a private question's notice and a finding with no area go under it.
 4. **The steps**: one per area, in the areas' order (`areas_command`'s, else the area labels sorted
-    by name), titled `<prefix><N>.<n> <area>` ("CR1.1 core"), labelled with the area's label, the
+    by name), titled `<prefix><N>.<n> <area>` ("CR1.1 core"), labeled with the area's label, the
     sweep label and `labels`, each ending `<!-- review CR1 step <area> -->`, and each made a sub-issue
     of the anchor.
 
@@ -90,7 +90,7 @@ and one run of numbers crosses them. `split <area> <parts>` gives the area's ste
 
 1. **The parts** are found by their markers, in every state: the first is the step Planning made
     (`<!-- review CR1 step <area> -->`), and part `k` ends `<!-- review CR1 part <k> <area> -->`.
-2. **Each missing part** is made: titled like the step, labelled like it (the area's label, the
+2. **Each missing part** is made: titled like the step, labeled like it (the area's label, the
     sweep label and `labels`), and made a sub-issue of the anchor.
 3. **Its place.** Each part after the first is moved to directly follow the part before it among
     the anchor's sub-issues (`PATCH repos/<repo>/issues/<anchor>/sub_issues/priority`), so the
@@ -261,7 +261,7 @@ writes (in the work pad or a scratch directory):
 `question`, `options` (two or more, each with what it means), `recommendation` and `area` are
 required; `claim`, a work-pad id, is optional. `area` is the claim's area, or `null` for a question
 about the review itself (Planning's, say). The issue is written as a walk-thru item (the question, the
-numbered options, the recommendation, the claim), labelled with `question_label`, `labels`, the sweep
+numbered options, the recommendation, the claim), labeled with `question_label`, `labels`, the sweep
 label and the area's label, and filed under the area's step by the parent search, as a finding is;
 a question with `area` `null` goes under the anchor. Its title follows the title rule,
 "CR1.1-3 Question: <the question's first line>" ("CR1-2 Question: ..." under the anchor), and its
