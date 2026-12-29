@@ -75,7 +75,11 @@ and green is `Merge is yours.`
 The owner squashes the bottom PR. Then, for the next one:
 
 1. **Confirm and cleanup** of the squashed PR, as for any PR (`CLAUDE.md`, *PR terms*).
-2. **Main merged into the next PR**, with a merge commit, not yet committed:
+2. **Main merged into the next PR at once**, even while the PR's own CI run is still going: after
+    the squash it usually conflicts with main, and GitHub starts no `pull_request` workflow on a
+    conflicting PR, so a fix pushed to it would sit with no CI at all. (A run still going then has
+    no kept tree for the shortcut to match, and the merge's run is a full one: still sooner than
+    a run that never starts.) The merge is a merge commit, not yet committed:
     `git merge --no-commit --no-ff <target remote>/main`. Git can get this merge wrong with or
     without a conflict. After a squash, the merge base is the target as it was before the stack,
     so the squash looks like a change of main's own, and a change the next PR made on top of the
