@@ -1,6 +1,6 @@
 ---
 name: pr-stack
-description: Stack pull requests so the owner's merges are mechanical. Use when several PRs are ready or being built at once (parallel agents, the owner away and merging in a batch on return), when a PR is to post on top of another open one, when the owner squashes the bottom PR of a stack and the next takes main in, or when setting up CI to pass a stacked PR's main merge at once. Covers when to stack, what a stacked PR may not do, its body and merge line, questions answered by recommendation and kept for the owner's review without holding a PR, the merge loop and its tree check, confirm for a stacked PR, and the CI shortcut with its script.
+description: Stack pull requests so the owner's merges are mechanical. Use when several PRs are ready or being built at once (parallel agents, the owner away and merging in a batch on return), when a PR is to post on top of another open one, when the owner squashes the bottom PR of a stack and the next takes main in, or when setting up CI to pass a stacked PR's main merge at once. Covers when to stack (every PR after the bottom, whatever files it touches, so a merge below it needs no full CI run), what a stacked PR may not do, its body and merge line, questions answered by recommendation and kept for the owner's review without holding a PR, the merge loop and its tree check, confirm for a stacked PR, and the CI shortcut with its script.
 ---
 
 # PR stack
@@ -15,7 +15,12 @@ rebase (`CLAUDE.md`, *PR terms*).
 
 ## Stacking
 
-1. **The first PR to post is the bottom.** It branches from main as any PR does.
+1. **The first PR to post is the bottom, and only it branches from main.** Every later PR stacks
+    on the tip (item 2), whatever files it touches: files that don't overlap are no reason to post
+    beside the stack. A PR posted beside it takes in, at each merge below it, work it never held,
+    so its tree changes and CI runs it in full each time; a stacked PR's main merge changes
+    nothing, and the CI shortcut passes it in about a minute. Sparing those runs is why a stack is
+    built this way.
 2. **A PR is stacked on only once it is green.** The next PR to post merges the stack's current
     tip (a merge commit) before it pushes for its PR: the tip is a green PR's head, never a branch
     still being fixed. Any conflict is resolved then, by whoever coordinates the stack, while the
