@@ -126,7 +126,10 @@ a full CI run, though the tree is one CI has passed. The shortcut passes such a 
 - **Each PR run whose required check passes keeps the tree it tested**, `git rev-parse 'HEAD^{tree}'`
     of its checkout (the PR merged into its base), as an artifact named `tested-tree` holding one
     file, `tree`. A failed check keeps none, so a rerun after a failure (an empty commit, say) runs
-    everything.
+    everything. A shortcut run's artifact also holds `run`, the run whose tree it matched
+    (`same_tree.py`'s `tested_run`): a shortcut builds nothing, so a tool after what a full run
+    built (its pages, its reports) follows `run`, through a chain of shortcuts if need be, and
+    never reads a log's words.
 - **The run's first job looks for its own tree** among the trees kept by the finished runs of the
     PR's head commit and the head's parents, whatever each run's own conclusion: [`same_tree.py`](same_tree.py), standard library only, never failing
     the run (any doubt answers `false`).
@@ -145,6 +148,7 @@ jobs:
     outputs:
       tree: ${{ steps.tested.outputs.tree }}
       tested: ${{ steps.tested.outputs.tested }}
+      tested_run: ${{ steps.tested.outputs.tested_run }}
     steps:
       - uses: actions/checkout@<pinned>
         with: { persist-credentials: false, fetch-depth: 3, submodules: true }
@@ -170,10 +174,12 @@ jobs:
           if [ "${{ needs.changes.result }}" = success ] && [ "${{ needs.changes.outputs.tested }}" = true ]; then exit 0; fi
           # … the usual: every job passed …
       - if: github.event_name == 'pull_request'
-        run: mkdir -p "$RUNNER_TEMP/tested" && echo "${{ needs.changes.outputs.tree }}" > "$RUNNER_TEMP/tested/tree"
+        run: |
+          mkdir -p "$RUNNER_TEMP/tested" && echo "${{ needs.changes.outputs.tree }}" > "$RUNNER_TEMP/tested/tree"
+          if [ "${{ needs.changes.outputs.tested }}" = true ]; then echo "${{ needs.changes.outputs.tested_run }}" > "$RUNNER_TEMP/tested/run"; fi
       - if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@<pinned>
-        with: { name: tested-tree, path: "${{ runner.temp }}/tested/tree", retention-days: 30 }
+        with: { name: tested-tree, path: "${{ runner.temp }}/tested/", retention-days: 30 }
 ```
 
 Found setting it up:
