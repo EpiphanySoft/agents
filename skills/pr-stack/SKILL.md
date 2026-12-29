@@ -35,6 +35,11 @@ rebase (`CLAUDE.md`, *PR terms*).
 
 ## A stacked PR
 
+- **Its title ends with its place in merge order**, ` (X of Y)`: the bottom is 1, and each PR
+    that stacks takes one more than the PR below it, when it posts; Y is the stack's planned total.
+    A plan's own order (the lanes as written) means nothing to someone reading the PR list, so a
+    plan names its lanes by their work, never by number. If Y changes (a coverage PR at the top),
+    the open PRs are retitled.
 - **Its body says what it stacks on** (`Stacked on #41`) and links a compare view of its own
     changes, the tip below it to its head
     (`https://github.com/<fork>/<repo>/compare/<below-branch>...<branch>`): until the PRs below it
