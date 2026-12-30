@@ -297,12 +297,14 @@ outside the session's working directories and on some command forms. So that age
 - **Commands in forms no check stops.** A check that can't tell where a command reaches asks, or
     refuses it outright, so each command is one a reader can follow:
     - A path from a variable is quoted with a guard (`rm -f "${dir:?}"/*`, never `rm -f $dir/*`).
-    - Paths are absolute, or `git -C <absolute path>`, never a `cd` out of the working directories
-        in a compound command, a relative `../..` climb, or a path computed in the command.
+    - Paths are absolute, or `git -C <absolute path>`, never a relative `../..` climb or a path
+        computed in the command.
+    - No `cd`, not even inside the working directories: the shell's folder carries over to later
+        commands, so a folder deleted later (a scratch folder cleaned up) is the shell's own, and
+        the delete asks.
     - A script of more than one line is written to a file in the agent's `temp/` folder with the
         file tool, then run as one plain command (`python3 /abs/temp/tmp.x/edit.py`). Never a
-        heredoc into an interpreter, `python -c` with a script of several lines, or a `cd` chain
-        before either.
+        heredoc into an interpreter or `python -c` with a script of several lines.
     - No `sleep` chained before other commands: a wait is a background command or a monitor with
         a deadline.
     - No long pipes around `git` (`git diff … | grep … | awk …`): write the output to a file, then

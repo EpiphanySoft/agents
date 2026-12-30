@@ -56,7 +56,9 @@ A check that can't tell where a command reaches asks, or refuses it, and a promp
 someone answers it (`CLAUDE.md`, *Agents that don't stop*):
 
 - A path from a variable is quoted with a guard: `rm -f "${dir:?}"/*`, never `rm -f $dir/*`.
-- Absolute paths, or `git -C <absolute path>`: no `cd` chains, no `../..` climbs, no computed paths.
+- Absolute paths, or `git -C <absolute path>`: no `../..` climbs, no computed paths.
+- No `cd` at all: the shell's folder carries over to later commands, so a folder deleted later is
+    the shell's own, and the delete asks.
 - A script of more than one line goes in a file under your `temp/` folder, written with the file
     tool, then runs as one plain command. Never a heredoc into an interpreter or `python -c` with
     several lines.
