@@ -1,7 +1,9 @@
 """Tests for coverage_report.py and coverage_impact.py: what counts and its area, V8's block coverage
 made into lines and branches (from ranges written here, and from node itself on a small script),
 the totals and their table, a measured run of a tiny tree, and the impact section from two
-totals.json files. A stub `gh` on PATH in a temp directory stands in for GitHub: nothing reaches it.
+totals.json files: its groups, the areas always shown, another project's names, and a head that
+passed by the CI shortcut. A stub `gh` on PATH in a temp directory stands in for GitHub: nothing
+reaches it.
 
     python -m pytest ci/test_coverage.py
 
@@ -467,13 +469,16 @@ STUB_GH = textwrap.dedent("""\
         print(json.dumps([{"databaseId": r["databaseId"], "headSha": r["headSha"]}
                           for r in runs][:int(option("--limit"))]))
     elif args[:2] == ["run", "download"]:
+        words = store.get("refused", {}).get(args[2] + " " + option("--name"))
+        if words:
+            refuse(words)
         kept = store["artifacts"].get(args[2])
         if not kept:
             refuse("no valid artifacts found to download")
         if option("--name") not in kept:
             refuse("no artifact matches any of the names or patterns provided")
         for name, content in kept[option("--name")].items():
-            with open(os.path.join(option("--dir"), name), "w") as f:
+            with open(os.path.join(option("--dir"), name), "w", encoding="utf-8") as f:
                 f.write(content if isinstance(content, str) else json.dumps(content))
     else:
         sys.stderr.write("stub gh: unexpected call\\n")
@@ -769,3 +774,110 @@ def test_another_projects_repository_workflow_and_artifact_are_the_ones_asked(hu
     code, out = hub.impact("--local", str(made), *theirs, capsys=capsys, workflow=False)
     assert out.startswith("Before: none yet (master has no ci.yml run that passed). After: this branch at dddddddd (measured locally).\n\n")
     assert "| **server** | — / — | 🟡 70.0% / 🔴 50.0% | — / — |\n" in out
+
+
+# ---- a head that passed by the CI shortcut ----------------------------------------------------------
+#
+# Why: a pull request's run that finds its tree already tested passes by skills/pr-stack's CI shortcut
+# and measures nothing, and its `tested-tree` artifact names the run whose tree it matched (`run`) so
+# that a tool after what a full run built follows it, never reading a log's words. This is the tool
+# every pull request's coverage section runs, held to that contract: the matched run through a chain
+# of shortcuts, and each way a chain can lead nowhere.
+
+TREE_KEPT = {"tree": "t" * 40 + "\n"}  # what a full run's tested-tree artifact holds
+
+
+def shortcut(run):
+    """What a shortcut run keeps: its tree, and the run whose tree it matched. No coverage artifact."""
+    return {"tested-tree": {**TREE_KEPT, "run": run}}
+
+
+def measured(totals):
+    return {"coverage": {"totals.json": totals}, "tested-tree": TREE_KEPT}
+
+
+def downloads(hub):
+    return [(c[2], c[c.index("--name") + 1]) for c in hub.calls() if c[:2] == ["run", "download"]]
+
+
+def test_for_a_head_that_passed_by_the_shortcut_it_reads_the_run_that_tested_the_tree(hub, capsys):
+    # the head's run 200 matched run 150, which measured
+    kept = {"100": measured(BEFORE), "150": measured(AFTER), "200": shortcut("150\n")}
+    code, out = hub.impact("--pr", "7", capsys=capsys, artifacts=kept)
+    assert code == 0
+    assert out == ("Before: master at aaaaaaaa (run 100). After: this branch at bbbbbbbb (run 150, which tested "
+                   "the tree that run 200 passed on by the CI shortcut).\n\n" + MOVED)  # fmt: skip
+    # only the artifact says which run: one look at the shortcut run's, by its name
+    assert downloads(hub) == [("200", "coverage"), ("200", "tested-tree"), ("150", "coverage"), ("100", "coverage")]
+    assert all(c[c.index("--repo") + 1] == "EpiphanySoft/agents" for c in hub.calls())
+    # through a chain of shortcuts: 200 matched 160, which matched 150
+    code, out = hub.impact("--pr", "7", capsys=capsys, artifacts={**kept, "200": shortcut("160"), "160": shortcut("150")})
+    assert "(run 150, which tested the tree that run 200 passed on by the CI shortcut)" in out
+    # a run that measured is itself, and nothing more is asked of it
+    code, out = hub.impact("--pr", "7", capsys=capsys, artifacts={**kept, "200": measured(AFTER)})
+    assert out == "Before: master at aaaaaaaa (run 100). After: this branch at bbbbbbbb (run 200).\n\n" + MOVED
+    assert downloads(hub) == [("200", "coverage"), ("100", "coverage")]
+    # another project's: its own coverage artifact's name, and pr-stack's for the tree
+    code, out = hub.impact("--pr", "7", "--repo", "o/r", "--artifact", "measure", capsys=capsys,
+                           artifacts={"100": {"measure": {"totals.json": BEFORE}}, "150": {"measure": {"totals.json": AFTER}},
+                                      "200": shortcut("150")})  # fmt: skip
+    assert "(run 150, which tested the tree that run 200 passed on by the CI shortcut)" in out
+    assert downloads(hub) == [("200", "measure"), ("200", "tested-tree"), ("150", "measure"), ("100", "measure")]
+    assert all(c[c.index("--repo") + 1] == "o/r" for c in hub.calls())
+
+
+LONG = {str(n): shortcut(str(n + 1)) for n in range(200, 240)}  # a chain with no end in sight
+
+
+@pytest.mark.parametrize("kept, looked", [
+    ({}, ["200"]),                                                   # nothing kept: a failed run, or one past its 30 days
+    ({"200": {"tested-tree": TREE_KEPT}}, ["200"]),                  # a full run that kept no coverage
+    ({"200": shortcut("\n")}, ["200"]),                              # a name that is no run's
+    ({"200": shortcut("150; rm -rf x")}, ["200"]),
+    ({"200": shortcut("١٥٠")}, ["200"]),
+    ({"200": shortcut("200")}, ["200"]),                             # itself
+    ({"200": shortcut("160"), "160": shortcut("200")}, ["200", "160"]),   # a ring
+    ({"200": shortcut("160")}, ["200", "160"]),                      # a chain that ends at a run with nothing kept
+    (LONG, [str(n) for n in range(200, 211)]),
+], ids=["no artifact", "no run named", "an empty name", "no number", "digits of another script", "itself", "a ring",
+        "a dead end", "too long"])  # fmt: skip
+def test_a_shortcut_run_that_leads_to_no_measured_run_stops_it_saying_why(hub, kept, looked):
+    said = (f"run 200's coverage artifact can't be had: gh run download 200 .* \\(and no run it matched by the CI "
+            f"shortcut has one: looked at {', '.join(looked)}, each by its tested-tree artifact's `run`\\)")  # fmt: skip
+    with pytest.raises(SystemExit, match=said):
+        hub.impact("--pr", "7", artifacts={"100": measured(BEFORE), **kept})
+    trees = [run for run, name in downloads(hub) if name == "tested-tree"]
+    assert trees == looked[:coverage_impact.FOLLOWED] and "100" not in [run for run, _ in downloads(hub)]
+
+
+def test_nothing_is_followed_for_master_or_for_two_runs_given_by_id(hub, capsys):
+    # a push to master always runs in full: its last passing run is read by its own artifact, or not at all
+    kept = {"100": shortcut("90"), "90": measured(BEFORE), "200": measured(AFTER)}
+    with pytest.raises(SystemExit, match="run 100's coverage artifact can't be had: .*no artifact matches[^(]*$"):
+        hub.impact("--pr", "7", artifacts=kept)
+    assert downloads(hub) == [("200", "coverage"), ("100", "coverage")]
+    # two runs given by id are compared as given
+    with pytest.raises(SystemExit, match="run 100's coverage artifact can't be had: .*no artifact matches[^(]*$"):
+        hub.impact("100", "200")
+    assert downloads(hub) == [("100", "coverage")]
+
+
+def test_a_refusal_along_the_way_is_ghs_own_never_read_as_no_artifact(hub):
+    kept = {"100": measured(BEFORE), "150": measured(AFTER), "200": shortcut("150")}
+    # of the head's own run: nothing is followed, and what gh said is said
+    with pytest.raises(SystemExit, match="run 200's coverage artifact can't be had: .*HTTP 502[^(]*$"):
+        hub.impact("--pr", "7", artifacts=kept, refused={"200 coverage": "HTTP 502: Bad Gateway"})
+    assert downloads(hub) == [("200", "coverage")]
+    # of its tested-tree artifact, and of the run it matched
+    for refused in ("200 tested-tree", "150 coverage"):
+        with pytest.raises(SystemExit, match=f"coverage_impact: gh run download {refused.split()[0]} .*HTTP 502: Bad Gateway$"):
+            hub.impact("--pr", "7", artifacts=kept, refused={refused: "HTTP 502: Bad Gateway"})
+
+
+def test_the_artifact_followed_is_the_one_pr_stacks_shortcut_keeps():
+    """The contract's other side: same_tree.py's name for the artifact, and the workflow in the
+    skill that writes the matched run into it as `run`."""
+    stack = ROOT / "skills" / "pr-stack"
+    assert f'ARTIFACT = "{coverage_impact.TREE}"\n' in (stack / "same_tree.py").read_text()
+    skill = (stack / "SKILL.md").read_text()
+    assert f"name: {coverage_impact.TREE}," in skill and '> "$RUNNER_TEMP/tested/run"' in skill

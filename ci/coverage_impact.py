@@ -15,6 +15,12 @@ commit, each read from the `totals.json` in the run's coverage artifact (`gh run
 When master has no run that passed yet, the section says so ("Before: none yet") and shows the
 After figures alone.
 
+A head whose run passed by the CI shortcut (skills/pr-stack) measured nothing, and keeps no
+coverage artifact: `--pr N` then reads the run that tested its tree, which that run's
+`tested-tree` artifact names (`run`), through a chain of up to FOLLOWED such runs, and the section
+says which run it read. A push to master always runs in full, so nothing is followed there, and
+two runs given by id are compared as given.
+
 Any project's: `--repo OWNER/NAME`, `--workflow FILE` and `--artifact NAME` say whose runs are
 read, which workflow's, and what the artifact that holds `totals.json` is called there. Without
 them they are this repository's, `tests.yml` and `coverage`. The project's own job writes
@@ -58,6 +64,10 @@ MOVE = 0.5  # points, in lines or in branches, for an area's row
 TOTAL = "all"
 BANDS = ((95.0, "⭐"), (80.0, "🟢"), (60.0, "🟡"), (0.0, "🔴"))
 LEGEND = "Legend: ⭐ 95% and up, 🟢 80–95%, 🟡 60–80%, 🔴 under 60%."
+TREE = "tested-tree"  # skills/pr-stack's artifact: the tree a pull request's run passed on, and a shortcut's `run`
+FOLLOWED = 10  # shortcut runs followed, each to the run it matched, before giving up
+# what gh says of a run that keeps no artifact of the name asked, or none at all
+NO_ARTIFACT = re.compile(r"no artifact matches|no valid artifacts found", re.IGNORECASE)
 # what gh says of a workflow the default branch doesn't have (yet): no run of it, not a failure
 NO_WORKFLOW = re.compile(r"workflow \S+ not found|could not find any workflows", re.IGNORECASE)
 
@@ -246,17 +256,54 @@ def pr_run(gh: Gh, of: Project, pr: int) -> dict[str, str]:
     return run
 
 
-def run_areas(gh: Gh, of: Project, run: str) -> dict[str, Area]:
-    """The areas the run measured, from the totals.json in its coverage artifact."""
+def _matched(gh: Gh, of: Project, run: str) -> str | None:
+    """The run whose tree a shortcut run matched: the `run` its tested-tree artifact holds
+    (skills/pr-stack, "The CI shortcut"). None where the run kept no such artifact (it failed, or
+    its 30 days are over), where the artifact names no run (a full run's), and where what it names
+    is no run's id."""
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            gh(["run", "download", run, "--repo", of.repo, "--name", of.artifact, "--dir", tmp])
+            gh(["run", "download", run, "--repo", of.repo, "--name", TREE, "--dir", tmp])
         except GhFailed as e:
-            raise SystemExit(f"coverage_impact: run {run}'s {of.artifact} artifact can't be had: {e}") from None
-        made = Path(tmp) / TOTALS
-        if not made.exists():
-            raise SystemExit(f"coverage_impact: run {run}'s {of.artifact} artifact has no {TOTALS}")
-        return areas(json.loads(made.read_text()), f"run {run}'s {TOTALS}")
+            if NO_ARTIFACT.search(e.stderr):
+                return None
+            raise
+        named = Path(tmp) / "run"
+        if not named.is_file():
+            return None
+        text = named.read_text(encoding="utf-8", errors="replace")[:64].strip()
+    return text if text.isascii() and text.isdigit() else None
+
+
+def run_areas(gh: Gh, of: Project, run: str, follow: bool = False) -> tuple[str, dict[str, Area]]:
+    """The run that measured `run`'s tree, and the areas it measured, from the totals.json in its
+    coverage artifact: `run` itself, or with `follow`, where it keeps no such artifact (it passed
+    by the CI shortcut and measured nothing), the run it matched, through a chain of shortcuts
+    FOLLOWED long at most."""
+    seen: list[str] = []
+    first: GhFailed | None = None  # what gh said of `run` itself
+    at = run
+    while True:
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                gh(["run", "download", at, "--repo", of.repo, "--name", of.artifact, "--dir", tmp])
+            except GhFailed as e:
+                absent = NO_ARTIFACT.search(e.stderr) is not None
+                if first is not None and not absent:
+                    raise  # along the chain, anything but "no such artifact" is gh's own failure
+                first = first or e
+            else:
+                made = Path(tmp) / TOTALS
+                if not made.exists():
+                    raise SystemExit(f"coverage_impact: run {at}'s {of.artifact} artifact has no {TOTALS}")
+                return at, areas(json.loads(made.read_text()), f"run {at}'s {TOTALS}")
+        seen.append(at)
+        matched = _matched(gh, of, at) if follow and absent and len(seen) <= FOLLOWED else None
+        if matched is None or matched in seen:
+            nor = (f" (and no run it matched by the CI shortcut has one: looked at {', '.join(seen)}, "
+                   f"each by its {TREE} artifact's `run`)" if follow and absent else "")  # fmt: skip
+            raise SystemExit(f"coverage_impact: run {run}'s {of.artifact} artifact can't be had: {first}{nor}")
+        at = matched
 
 
 def local_areas(path: Path) -> dict[str, Area]:
@@ -266,8 +313,13 @@ def local_areas(path: Path) -> dict[str, Area]:
     return areas(json.loads(path.read_text()), str(path))
 
 
-def _of_run(run: dict[str, str]) -> str:
-    return f"at {run['sha'][:8]} (run {run['id']})" if run.get("sha") else f"at run {run['id']}"
+def _of_run(run: dict[str, str], read: str) -> str:
+    """Where a run's figures come from: its commit and the run read, which is another run when
+    `run` passed by the CI shortcut."""
+    if read != run["id"]:
+        return (f"at {run['sha'][:8]} (run {read}, which tested the tree that run {run['id']} "
+                "passed on by the CI shortcut)")  # fmt: skip
+    return f"at {run['sha'][:8]} (run {read})" if run.get("sha") else f"at run {read}"
 
 
 def _of_local(sha: str | None) -> str:
@@ -299,8 +351,9 @@ def main(argv: list[str] | None = None, gh: Gh = gh, head_commit: Callable[[], s
         p.error("give --pr N, or --local, or the base run and the head run")
     of = Project(a.repo, a.workflow, a.artifact)
 
-    def of_run(run: dict[str, str]) -> tuple[str, dict[str, Area]]:
-        return _of_run(run), run_areas(gh, of, run["id"])
+    def of_run(run: dict[str, str], follow: bool = False) -> tuple[str, dict[str, Area]]:
+        read, found = run_areas(gh, of, run["id"], follow)
+        return _of_run(run, read), found
 
     try:
         if a.runs:
@@ -310,7 +363,7 @@ def main(argv: list[str] | None = None, gh: Gh = gh, head_commit: Callable[[], s
             if a.local is not None:
                 after = _of_local(head_commit()), local_areas(a.local)
             else:
-                after = of_run(pr_run(gh, of, a.pr))
+                after = of_run(pr_run(gh, of, a.pr), follow=True)
             base = master_run(gh, of)
             before = of_run(base) if base else None
     except GhFailed as e:
