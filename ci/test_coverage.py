@@ -395,13 +395,17 @@ def test_a_run_measures_the_tests_processes_and_the_report_totals_them_by_area(t
     demo = totals["skills/demo"]
     assert (demo["files"], demo["lines"], demo["reached"]) == (2, 12, 7)
     assert demo["branches"] >= 2 and 0 < demo["taken"] < demo["branches"]
-    assert totals["web"] == {"files": 2, "lines": 10, "reached": 5 if node else 0,
-                             "branches": 1 if node else 0, "taken": 0}  # fmt: skip
+    web = totals["web"]
+    assert (web["files"], web["lines"]) == (2, 10)
     rows = {r["path"]: r for r in json.loads((out / "files.json").read_text())}
     assert sorted(rows) == ["skills/demo/never.py", "skills/demo/tool.py", "web/app.js", "web/idle.js"]
     assert rows["skills/demo/tool.py"]["missed"] == [[7, 7], [11, 11]]
     assert rows["skills/demo/never.py"]["missed"] == [[1, 1], [4, 5]]
-    assert rows["web/app.js"]["missed"] == ([[3, 4]] if node else [[1, 7]])
+    assert rows["web/idle.js"]["missed"] == [[1, 3]]
+    if node:  # the branch its test never takes: its `return`, and its closing brace where V8 ends the block
+        assert rows["web/app.js"]["missed"] in ([[3, 4]], [[3, 3]]) and web["branches"] > web["taken"]
+    else:
+        assert rows["web/app.js"]["missed"] == [[1, 7]] and (web["reached"], web["branches"]) == (0, 0)
     summary = (out / "summary.md").read_text()
     assert summary == coverage_report.summary(totals) and "| skills/demo | 2 | 58.3% | 7 of 12 |" in summary
     assert shown.read_text() == summary and summary in capsys.readouterr().out
@@ -646,3 +650,11 @@ def test_each_band_has_its_mark_and_a_row_needs_half_a_point():
     assert rows(area(1000, 500, 10, 5), area(1000, 495, 10, 5)) == ["x", "**all**"]
     assert rows(area(1000, 500, 1000, 500), area(1000, 500, 1000, 505)) == ["x", "**all**"]
     assert rows(area(1000, 500, 0, 0), area(1000, 500, 10, 5)) == ["x", "**all**"], "branches where there were none"
+
+
+def test_the_workflow_keeps_what_the_report_writes_under_the_name_the_impact_reads():
+    workflow = (ROOT / ".github" / "workflows" / coverage_impact.WORKFLOW).read_text()
+    assert "ci/coverage_report.py run " in workflow and "ci/coverage_report.py report" in workflow
+    assert f"name: {coverage_impact.ARTIFACT}\n" in workflow
+    assert (coverage_report.OUT / coverage_impact.TOTALS).as_posix() in workflow
+    assert coverage_impact.LOCAL == ROOT / coverage_report.OUT / coverage_impact.TOTALS

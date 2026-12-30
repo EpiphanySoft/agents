@@ -1,7 +1,12 @@
 # The repository's tests, on every pull request and every push to master: each test_*.py under
-# tests/, skills/ and messages/, with pytest; messages/test_messages.py also runs messages.js's cases
-# with the runner's node, so the Python and JavaScript formatters are held to the same cases.
-# Each action is pinned by its commit SHA, pytest and its own packages by version.
+# tests/, skills/, messages/ and ci/, with pytest; messages/test_messages.py also runs messages.js's
+# cases with the runner's node, so the Python and JavaScript formatters are held to the same cases.
+# The run is measured (ci/coverage_report.py): the Python by coverage.py, in the tests' own process
+# and in every Python process they start, the JavaScript by node's own V8 coverage. The table by
+# area goes to the job summary, and the `coverage` artifact keeps it with totals.json, which
+# ci/coverage_impact.py reads for a pull request's coverage impact, and files.json.
+# mutmut isn't installed: the tests that run it itself skip.
+# Each action is pinned by its commit SHA, pytest, its own packages and coverage.py by version.
 name: tests
 on:
   pull_request:
@@ -23,8 +28,18 @@ jobs:
           persist-credentials: false
       - run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet pytest==9.2.0 iniconfig==2.3.1 packaging==26.3 pluggy==1.7.0 Pygments==2.21.0
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet pytest==9.2.0 iniconfig==2.3.1 packaging==26.3 pluggy==1.7.0 Pygments==2.21.0 coverage==7.17.2
       - run: |
           python3 --version
           node --version
-          "$RUNNER_TEMP/venv/bin/python" -m pytest -q -rs
+          "$RUNNER_TEMP/venv/bin/python" ci/coverage_report.py run -q -rs
+      - run: |
+          "$RUNNER_TEMP/venv/bin/python" ci/coverage_report.py report
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: coverage
+          path: |
+            temp/coverage/summary.md
+            temp/coverage/totals.json
+            temp/coverage/files.json
+          if-no-files-found: error
