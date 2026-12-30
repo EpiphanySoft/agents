@@ -362,6 +362,12 @@ an action that fails or is refused (an error, a refusal, a toast); the last cove
 - **Each problem has a stable code** (`name-required`, `name-too-long`), from which its words are
     made: code and tests tell problems apart by the code, so the words can change, or be translated,
     without a test changing.
+- **One table of codes to templates** holds every message's words; a call site names a code and its
+    values and never builds words. The templates are a subset of ICU MessageFormat (`{name}`,
+    `{n, plural, one {…} other {…}}`, `{x, select, … other {…}}`), made into words by the adjacent
+    `messages/messages.py` and `messages/messages.js`, both held to `messages/cases.json`. A project
+    copies the one it needs into its own source, since an app's build doesn't ship this submodule,
+    and keeps a test that its copy matches the one at its pin.
 - **Contractions** ("can't", "isn't") are each project's choice: its owner is asked, and the answer
     is recorded in the app's requirements.
 - **The app never names itself as the speaker**, in any message it shows (errors, alerts, status

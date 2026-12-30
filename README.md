@@ -9,3 +9,8 @@ Personal Claude configuration (`CLAUDE.md`, shared hooks, and the scripts), and 
 - `skills/pr-review`: a review of one open pull request against its requirements, posted on it as COMMENT reviews.
 - `skills/pr-respond`: the author's side of a pull request: answering its open comments by fixing, replying and pushing.
 - `skills/pr-stack`: pull requests stacked so the owner's merges are mechanical, and the CI shortcut that passes a stacked PR's main merge at once.
+
+And beside them:
+
+- `messages/`: a message's words made from its code, in a subset of ICU MessageFormat: `messages.py` and `messages.js`, both held to `cases.json`.
+- `.github/workflows/tests.yml`: every test here, on each pull request and push to master.
