@@ -317,11 +317,16 @@
                 fraction = kept.slice(kept.length - places.most);
             }
             fraction = fraction.padEnd(places.least, "0");
-            fraction = fraction.slice(0, places.least) + fraction.slice(places.least).replace(/0+$/, "");
+            let end = fraction.length;
+            while (end > places.least && fraction[end - 1] === "0") end--;
+            fraction = fraction.slice(0, end);
         }
         whole = whole.replace(/^0+(?=[0-9])/, "");
         if (/^0*$/.test(whole + fraction)) sign = "";  // a zero has no sign
-        return sign + whole.replace(/\B(?=(?:[0-9]{3})+$)/g, ",") + (fraction ? "." + fraction : "");
+        const first = whole.length % 3 || 3;
+        let grouped = whole.slice(0, first);
+        for (let i = first; i < whole.length; i += 3) grouped += "," + whole.slice(i, i + 3);
+        return sign + grouped + (fraction ? "." + fraction : "");
     }
 
     function text(v) {

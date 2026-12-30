@@ -83,7 +83,7 @@ its agents/ pin, since an app's build doesn't ship the submodule.
 """
 
 import re
-from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Context, Decimal
+from decimal import MAX_EMAX, MIN_EMIN, ROUND_HALF_EVEN, ROUND_HALF_UP, Context, Decimal
 
 __all__ = ["MessageError", "Messages", "english_plural", "format_template", "parse"]
 
@@ -355,8 +355,8 @@ def _number(v, places=None):
     if places:
         least, most, rounding = places
         # on the decimal digits, with room for every one of them: the default context keeps 28
-        rounded = Decimal(s).quantize(Decimal((0, (1,), -most)), rounding=rounding,
-                                      context=Context(prec=len(s) + most + 1))  # fmt: skip
+        room = Context(prec=len(s) + most + 1, Emax=MAX_EMAX, Emin=MIN_EMIN)
+        rounded = Decimal(s).quantize(Decimal((0, (1,), -most)), rounding=rounding, context=room)
         whole, _, fraction = format(rounded, "f").partition(".")
         fraction = fraction[:least] + fraction[least:].rstrip("0")
         s = whole + ("." + fraction if fraction else "")
@@ -364,7 +364,10 @@ def _number(v, places=None):
     whole = whole.lstrip("0") or "0"
     if not (whole + (fraction or "")).strip("0"):
         sign = ""  # a zero has no sign
-    return sign + format(int(whole), ",") + ("." + fraction if fraction else "")
+    # grouped as text: int() refuses a string of more than a few thousand digits
+    first = len(whole) % 3 or 3
+    groups = [whole[:first], *(whole[i : i + 3] for i in range(first, len(whole), 3))]
+    return sign + ",".join(groups) + ("." + fraction if fraction else "")
 
 
 def _text(v):

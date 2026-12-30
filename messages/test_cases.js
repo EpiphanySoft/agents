@@ -4,6 +4,7 @@
 const assert = require("assert");
 const fs = require("fs");
 const path = require("path");
+const vm = require("vm");
 const {MessageError, formatTemplate, messages} = require("./messages.js");
 
 const data = JSON.parse(fs.readFileSync(path.join(__dirname, "cases.json"), "utf8"));
@@ -91,6 +92,21 @@ const seen = [];
 const typed = messages({c: "{a, money}{b, money, in words }"}, {types: {money: (value, style) => { seen.push([value, style]); return ""; }}});
 if (typed.format("c", {a: 1.5, b: null}) !== "" || !same(seen, [[1.5, undefined], [null, "in words"]])) failures.push("table: a type's function is given the value as it is, and the style or undefined");
 
+// A type's function that fails by an error of its own: that error, as it is.
+try {
+    messages({c: "{a, boom}"}, {types: {boom: () => { throw new RangeError("its own"); }}}).format("c", {a: 1});
+    failures.push("table: a type's own error: no error");
+} catch (e) {
+    if (!(e instanceof RangeError) || e.message !== "its own") failures.push(`table: a type's own error came as ${e.name}: ${e.message}`);
+}
+
+// As a page's plain <script>, where there is no `module`: the global `messages`.
+const page = {};
+vm.runInNewContext(fs.readFileSync(path.join(__dirname, "messages.js"), "utf8"), page, {filename: path.join(__dirname, "messages.js")});
+if (!page.messages || page.messages.messages({c: "{n, number} <b>rows</b>"}, {tags: ["b"]}).format("c", {n: 1234}) !== "1,234 rows") {
+    failures.push("as a page's script: the global `messages`");
+}
+
 // What JSON can't write, and what only JavaScript has: each is refused as a MessageError.
 for (const template of ["{n}", "{n, number}", "{n, number, ::.00}", "{n, plural, other {#}}"]) {
     for (const never of [NaN, Infinity, -Infinity, true, false, undefined, null, 10n, 2n ** 60n, {}, [], () => 1, Symbol.iterator,
@@ -102,6 +118,11 @@ if (formatTemplate("{n, number}", {n: Number.MAX_SAFE_INTEGER}) !== "9,007,199,2
 if (formatTemplate("{n, number}", {n: Number.MIN_VALUE}) !== "0." + "0".repeat(323) + "5") failures.push("the smallest number, in plain digits");
 if (formatTemplate("{n, number, ::.##}", {n: Number.MIN_VALUE}) !== "0") failures.push("the smallest number, rounded");
 if (formatTemplate("{n, number}", {n: 0.1 + 0.2}) !== "0.30000000000000004") failures.push("a number's own digits");
+const long = "1" + "0".repeat(5000);
+if (formatTemplate("{n, number}", {n: long}) !== "100" + ",000".repeat(1666)) failures.push("a string of 5,001 digits");
+if (formatTemplate("{n, number, ::precision-integer rounding-mode-half-up}", {n: long + ".5"}) !== "100" + ",000".repeat(1665) + ",001") {
+    failures.push("a string of 5,001 digits, rounded");
+}
 
 for (const f of failures) console.log(f);
 console.log(`${cases.length} cases, ${failures.length} failures`);

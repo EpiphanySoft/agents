@@ -119,6 +119,8 @@ def test_a_type_with_no_function_fails_when_the_table_loads_and_a_built_in_isnt_
     m = Messages({"c": "{a, money}{b, money, in words }"}, types={"money": lambda value, style: seen.append((value, style)) or ""})
     assert m.format("c", {"a": Decimal("1.50"), "b": None}) == ""
     assert seen == [(Decimal("1.50"), None), (None, "in words")], "the value as given, and the style or None"
+    with pytest.raises(ZeroDivisionError):  # a function that fails by an error of its own: that error, as it is
+        Messages({"c": "{a, boom}"}, types={"boom": lambda value, style: 1 / 0}).format("c", {"a": 1})
 
 
 def test_a_bool_is_refused_before_it_is_read_as_the_int_it_is():
@@ -150,6 +152,9 @@ def test_pythons_own_numbers_follow_the_same_rules():
     assert number(Decimal("2.675"), "::.00") == "2.68" and number(Decimal("2.665"), "::.00") == "2.66"
     assert number(Decimal("2.665"), "::.00 rounding-mode-half-up") == "2.67"
     assert number(Decimal("1" + "0" * 40 + ".125"), "::.00") == "10," + "000," * 12 + "000.12", "past a context's 28 digits"
+    long = "1" + "0" * 5000  # more digits than int() takes from a string
+    assert number(long) == number(Decimal(long)) == "100" + ",000" * 1666
+    assert number(long + ".5", "::precision-integer rounding-mode-half-up") == "100" + ",000" * 1665 + ",001"
     assert format_template("{n}", {"n": Decimal("1234.50")}) == "1234.50"
     assert format_template("{n}", {"n": Decimal("1E+3")}) == "1000"
     # the float's shortest form, never its binary value: 0.1 + 0.2 isn't 0.3, and says so
