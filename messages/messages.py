@@ -12,8 +12,9 @@ The subset:
     {x, select, a {...} b {...} other {...}}      by the value as text
     <name>...</name>                        a tag: its words, marked for the screen that shows them
     ''                                      a literal '
-    '{' ... '}', '<' (or '#' in a plural)   a quoted literal, as ICU's default apostrophe mode reads it
-A ' starts a quote only before a character that needs one ({, }, <, and # in a plural); any other '
+    '{' ... '}', '<', '>' (or '#' in a plural)   a quoted literal, as ICU's default apostrophe mode
+                                            reads it, with < and > as FormatJS's rich text adds them
+A ' starts a quote only before a character that needs one ({, }, <, >, and # in a plural); any other '
 is a literal ' ("can't"), so only a ' meant literally before one of those is written ''. Every
 plural and select has an `other` case. A value missing from the values given is an error, never a
 blank.
@@ -48,7 +49,7 @@ holds no markup, only these names: what a tag looks like or does (a link that op
 warning's color) is the screen's, which maps each name to a component and takes what a link needs
 from that mapping or a value. The table is given the names its screens map (`tags`), and a
 template with any other tag fails when the table loads. A literal < is quoted ('<'); a > alone is
-text.
+text, and '>' is a quoted >, as FormatJS reads it.
 
 `format` gives the words as one text, the tags dropped and their words kept (for a log, a mail's
 text body, an API's words). `format_parts` gives them in pieces, for a screen that draws a value
@@ -136,7 +137,7 @@ def _nodes(s, i, in_plural):
                 text.append("'")
                 i += 2
                 continue
-            if i + 1 < n and (s[i + 1] in "{}<" or (in_plural and s[i + 1] == "#")):
+            if i + 1 < n and (s[i + 1] in "{}<>" or (in_plural and s[i + 1] == "#")):
                 j = i + 1
                 while True:
                     if j >= n:

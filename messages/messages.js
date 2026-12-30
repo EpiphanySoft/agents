@@ -105,7 +105,7 @@
             const c = s[i];
             if (c === "'") {
                 if (s[i + 1] === "'") { text += "'"; i += 2; continue; }
-                if (i + 1 < s.length && ("{}<".includes(s[i + 1]) || (inPlural && s[i + 1] === "#"))) {
+                if (i + 1 < s.length && ("{}<>".includes(s[i + 1]) || (inPlural && s[i + 1] === "#"))) {
                     let j = i + 1;
                     for (;;) {
                         if (j >= s.length) throw new MessageError(`unclosed quote at ${i} in ${JSON.stringify(s)}`);
