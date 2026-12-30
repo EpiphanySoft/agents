@@ -1,0 +1,22 @@
+# What `ci/coverage_report.py run` has coverage.py measure: the Python files of the tree it runs on
+# (MEASURED_ROOT, which it sets), lines and branches, in the tests' own process and in every Python
+# process they start that inherits the environment (many tests run their script as a command).
+# Each process writes a data file of its own, which `ci/coverage_report.py report` combines.
+#
+# Nothing here says which files count: coverage_report.py's area_of does, and leaves the test
+# files out. The two `omit` patterns only keep out what could never count: scratch files, where a
+# virtual environment may be, and hidden folders.
+#
+# The files are named by `include`, not by `source`: with `source` every process, at its end, looks
+# through the whole tree for the files it didn't run, and the tests start about a thousand.
+# `report` adds the files no process ran, so they count with nothing reached.
+[run]
+branch = true
+patch = subprocess
+include = ${MEASURED_ROOT?}/*
+omit =
+    ${MEASURED_ROOT?}/temp/*
+    ${MEASURED_ROOT?}/.*/*
+# A stand-in a test starts (a fake gh, a fake mutmut) runs none of the measured files; its "no data
+# was collected" warning would land in the output the test reads.
+disable_warnings = no-data-collected
