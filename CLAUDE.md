@@ -329,6 +329,79 @@ issues and messages to me ("color", "behavior", "center", "labeled", "initialize
 exception is "cancelled" and "cancelling", which are common in US use too. Other software's names
 stay as they are spelled (an API's `ERROR_CANCELLED`, a product's own name).
 
+# Messages an app shows
+
+What a program shows its user follows these rules. The first ones are for a value that is wrong or
+an action that fails or is refused (an error, a refusal, a toast); the last covers every message.
+
+- **Which form: can the screen point at the value to change?** When the fix is to change a value,
+    the message is on that value's field, which is highlighted (a red border), in the field form
+    below; for a relation between values, on the one to change, most often the one that depends on
+    the other ("End date must be on or after the start date"). When no field is to blame, the
+    message takes the action form.
+- **The field form**: the message speaks of the value and says what a correct one looks like,
+    since the label is already beside it: "Value must be less than 10", "Value must be greater than
+    2", "Address must start with https://, ssh:// or user@", "Address must be a git repository root
+    URL (ending in .git)".
+- **A message detached from its value** (an info bar, a toast, a row's problem): the same, with the
+    label that ties it to the value: "Trust address must be a git repository root URL (ending in
+    .git)".
+- **Every error is found and shown**, each on its own line, never only the first, so fixing one
+    never reveals the next. Where one fault hides others (a form that can't be read), the faults that
+    don't depend on it are still shown.
+- **A required value that is missing** is that item's only error, "Value is required": there is no
+    value to check further. A value required only under a condition names it when the screen doesn't
+    show it already ("Reason is required to explain a balance adjustment"); a field that appears only
+    under its condition says "Reason is required".
+- **The action form**, for an action that failed or was refused before it started:
+    "<thing> <state>: <cause> (<remedy>)": "Update not installed: downloaded setup missing (update
+    again)". The remedy is what the reader can do about it, and is left out when there is none: never
+    a filler such as "(try again later)" or "(contact an admin)" unless that is the remedy.
+- **What works, not what doesn't**: a limit's message names the limit ("must be less than 254
+    characters"), never what the value is over.
+- **Each problem has a stable code** (`name-required`, `name-too-long`), from which its words are
+    made: code and tests tell problems apart by the code, so the words can change, or be translated,
+    without a test changing.
+- **One table of codes to templates** holds every message's words; a call site names a code and its
+    values and never builds words. The templates are a subset of ICU MessageFormat (`{name}`,
+    `{n, number}`, `{n, plural, one {…} other {…}}`, `{x, select, … other {…}}`) with FormatJS's
+    tags (`<name>…</name>`), made into words by the adjacent `messages/messages.py` and
+    `messages/messages.js`, both held to `messages/cases.json`. A project copies the one it needs
+    into its own source, since an app's build doesn't ship this submodule, and keeps a test that
+    its copy matches the one at its pin.
+- **A number is written by its type**, the same digits by both formatters. A plain `{n}` is the
+    number's digits and no more, so a year or an id gets no comma. `{n, number}` groups them
+    (`1,234.5`) and never rounds. Places come from ICU's number skeletons: `{n, number, ::.00}` is
+    exactly two and `{n, number, ::.##}` at most two, rounded on the decimal digits the reader
+    sees, never on a float's binary value, half-even unless the skeleton says
+    `rounding-mode-half-up`. An integer past 2^53 is given as a string of digits, since JavaScript
+    can't hold it. A project's own types (`{d, date}`, `{a, money}`) are written by functions it
+    gives the table, and a type with no function is an error when the table loads; money computed
+    by the app's own rules is such a type.
+- **What a screen draws its own way comes in parts** (`format_parts`, beside `format`'s one text).
+    A value is its own piece, a typed one carrying its type: an amount masked or colored by its
+    sign, a name as a link. A tag
+    marks the words a component shows, as in
+    `Sync failed: credentials expired (<fix>Change Credentials</fix>)`: FormatJS's rich-text
+    syntax, which is its extension, not ICU's own. A tag is a name with no attributes, and the
+    screen maps each name to a component (a link that opens a dialog, a warning's color); what a
+    link needs comes from that mapping or a value, never the template. A tag no screen maps is an
+    error when the table loads. The one text drops the tags and keeps their words (a log, a mail's
+    text body, an API's words).
+- **A message's words are text, never markup.** A template holds no markup, only tag names, and a
+    value is never read as either: `<script>alert(1)</script>` given as a value is shown as those
+    characters. Every piece goes to the screen as text (a text node, the framework's own escaping),
+    never through an HTML sink (`innerHTML`, `dangerouslySetInnerHTML`). A QML `Text` that shows a
+    message sets `textFormat: Text.PlainText`, since QML's default reads HTML-like text. What
+    writes HTML (a mail's HTML body) escapes every piece as it writes it.
+- **Contractions** ("can't", "isn't") are each project's choice: its owner is asked, and the answer
+    is recorded in the app's requirements.
+- **The app never names itself as the speaker**, in any message it shows (errors, alerts, status
+    lines, confirmations, emails): its reader is in it. Its name stays where it names the product (a
+    button or a title that acts on it, its own row, its log), and where the app's requirements list an
+    exception of its own (an email subject that starts with the app's name, so its mail can be
+    filtered).
+
 # Message timestamps
 
 A hook in `$CLAUDE_CONFIG_DIR/settings.json` adds `Now (Chicago): Oct 29, 8:10 AM` after every prompt
