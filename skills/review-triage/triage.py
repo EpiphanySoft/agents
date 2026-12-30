@@ -725,7 +725,10 @@ def main(argv=None):
                         help="check: the schedule alone, without reading GitHub")
     parser.add_argument("--step", default="", help="sorted: check these steps alone, each named "
                         "by its area or its issue's number, separated by commas")
-    args = parser.parse_args(argv)
+    # Intermixed, so an option may stand anywhere among the command and its arguments on every
+    # Python: parse_args before 3.12.7 (Ubuntu 24.04 has 3.12.3) ends `args`, empty, at an option
+    # that follows the command, and refuses the arguments after it as unrecognized.
+    args = parser.parse_intermixed_args(argv)
     try:
         config = fr.load_config(args.config)
         steps = [s for s in args.step.split(",") if s]

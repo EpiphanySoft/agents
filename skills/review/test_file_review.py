@@ -944,6 +944,27 @@ class FileReviewTest(unittest.TestCase):
         self.assertEqual(self.run_script("dry-run").returncode, 0)
         self.assertNotIn(["label", "list"], [c[:2] for c in self.calls()])
 
+    # ---- the command line ----
+
+    def test_an_option_may_stand_anywhere_among_a_commands_arguments(self):
+        # Python before 3.12.7 (CI's is 3.12.3) reads an option between the command and its
+        # arguments its own way: argparse refused what follows it. The script's refusals show the
+        # arguments were read.
+        for args, needle in ((("plan", "--dry-run", "x"), "plan takes no file"),
+                             (("pr", "--pad", "nowhere", "post", "74"), "work pad nowhere: not a folder"),
+                             (("pr", "post", "--pad", "nowhere", "74"), "work pad nowhere: not a folder"),
+                             (("--pad", "nowhere", "respond", "74"), "work pad nowhere: not a folder"),
+                             (("pr", "file", "--all", "74"), "work pad review/pr-74: not a folder")):
+            done = self.run_script(*args)
+            self.assertEqual(done.returncode, 2, args)
+            self.assertIn("refused: ", done.stderr, args)
+            self.assertIn(needle, done.stderr, args)
+        path = self.root / "q.json"
+        path.write_text(json.dumps(self.QUESTION))
+        done = self.run_script("question", "--pad", "review/1", str(path), "--sweep", "CR1")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("filed: https://github.com/owner/proj/issues/101", done.stdout)
+
 
 class PlanTest(unittest.TestCase):
     """Planning's `plan`: its prerequisites, the sweep's label, its anchor and one step per area
