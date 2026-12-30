@@ -1,6 +1,7 @@
-"""Tests for coverage_report.py: what counts and its area, V8's block coverage made into lines and
-branches (from ranges written here, and from node itself on a small script), the totals and their
-table, and a measured run of a tiny tree.
+"""Tests for coverage_report.py and coverage_impact.py: what counts and its area, V8's block coverage
+made into lines and branches (from ranges written here, and from node itself on a small script),
+the totals and their table, a measured run of a tiny tree, and the impact section from two
+totals.json files. A stub `gh` on PATH in a temp directory stands in for GitHub: nothing reaches it.
 
     python -m pytest ci/test_coverage.py
 
@@ -14,6 +15,7 @@ import subprocess
 import textwrap
 from pathlib import Path
 
+import coverage_impact
 import coverage_report
 import pytest
 from coverage_report import File
@@ -423,3 +425,224 @@ def test_a_python_file_coverage_has_no_figures_for_is_named(tmp_path, monkeypatc
     assert (out / "summary.md").read_text().endswith("**Not measured** (in no figure above): `ci/tool.py`.\n")
     with pytest.raises(SystemExit):
         coverage_report.main(["--root", str(tmp_path), "report", "extra"])
+
+
+# ---- the impact section ------------------------------------------------------------------------------
+
+STUB_GH = textwrap.dedent("""\
+    #!/usr/bin/env python3
+    # A stand-in for gh that answers from store.json: the pull requests' heads, the runs of
+    # tests.yml (newest first), and each run's coverage artifact.
+    import json, os, sys
+    root = os.environ["STUB_ROOT"]
+    store = json.load(open(os.path.join(root, "store.json")))
+    args = sys.argv[1:]
+    with open(os.path.join(root, "gh-calls.jsonl"), "a") as log:
+        log.write(json.dumps(args) + "\\n")
+
+    def option(name):
+        return args[args.index(name) + 1] if name in args else None
+
+    def refuse(words):
+        sys.stderr.write(words + "\\n")
+        sys.exit(1)
+
+    if store.get("refuses"):
+        refuse(store["refuses"])
+    if args[:2] == ["pr", "view"]:
+        print(json.dumps({"headRefOid": store["prs"][args[2]]}))
+    elif args[:2] == ["run", "list"]:
+        if not store.get("workflow", True):
+            refuse("HTTP 404: workflow tests.yml not found on the default branch "
+                   "(https://api.github.com/repos/o/r/actions/workflows/tests.yml)")
+        runs = [r for r in store["runs"]
+                if r["conclusion"] == option("--status")
+                and option("--commit") in (None, r["headSha"])
+                and option("--branch") in (None, r["branch"])
+                and option("--event") in (None, r["event"])]
+        print(json.dumps([{"databaseId": r["databaseId"], "headSha": r["headSha"]}
+                          for r in runs][:int(option("--limit"))]))
+    elif args[:2] == ["run", "download"]:
+        made = store["artifacts"].get(args[2])
+        if made is None:
+            refuse("no artifact matches any of the names or patterns provided")
+        for name, content in made.items():
+            with open(os.path.join(option("--dir"), name), "w") as f:
+                json.dump(content, f)
+    else:
+        sys.stderr.write("stub gh: unexpected call\\n")
+        sys.exit(3)
+    """)
+
+
+def area(lines, reached, branches, taken, files=1):
+    return {"files": files, "lines": lines, "reached": reached, "branches": branches, "taken": taken}
+
+
+BEFORE = {"messages": area(200, 150, 40, 20), "skills/gone": area(10, 5, 0, 0),
+          "skills/review": area(1000, 900, 300, 270)}  # fmt: skip
+AFTER = {"ci": area(100, 96, 20, 19), "messages": area(200, 180, 40, 22),
+         "skills/review": area(1000, 904, 300, 270)}  # fmt: skip
+A, B, C = "a" * 40, "b" * 40, "c" * 40
+HEAD = "| Area | Before (lines / branches) | After (lines / branches) | Gain (lines / branches) |\n|---|---|---|---|\n"
+LEGEND = "\nLegend: ⭐ 95% and up, 🟢 80–95%, 🟡 60–80%, 🔴 under 60%.\n"
+# skills/review moved 0.4 of a point in lines and not at all in branches: no row
+MOVED = (
+    HEAD
+    + "| ci | — / — | ⭐ 96.0% / ⭐ 95.0% | — / — |\n"
+    + "| messages | 75.0% / 50.0% | 🟢 90.0% / 🔴 55.0% | +15.0 / +5.0 |\n"
+    + "| skills/gone | 50.0% / — | — / — | — / — |\n"
+    + "| **all** | 87.2% / 85.3% | 🟢 90.8% / 🟢 86.4% | +3.6 / +1.1 |\n"
+    + LEGEND
+)
+ALONE = (
+    HEAD
+    + "| ci | — / — | ⭐ 96.0% / ⭐ 95.0% | — / — |\n"
+    + "| messages | — / — | 🟢 90.0% / 🔴 55.0% | — / — |\n"
+    + "| skills/review | — / — | 🟢 90.4% / 🟢 90.0% | — / — |\n"
+    + "| **all** | — / — | 🟢 90.8% / 🟢 86.4% | — / — |\n"
+    + LEGEND
+)
+
+
+def run(number, sha, branch="master", event="push", conclusion="success"):
+    return {"databaseId": number, "headSha": sha, "branch": branch, "event": event, "conclusion": conclusion}
+
+
+class Hub:
+    """The stub gh's store, and the calls made to it."""
+
+    def __init__(self, root):
+        self.root = root
+        # master failed last (300), after it passed (100); the pull request's head, B, passed (200)
+        self.store = {"prs": {"7": B},
+                      "runs": [run(300, C, conclusion="failure"), run(200, B, "topic", "pull_request"),
+                               run(100, A), run(90, A)],
+                      "artifacts": {"100": {"totals.json": BEFORE}, "200": {"totals.json": AFTER}}}  # fmt: skip
+
+    def impact(self, *argv, capsys=None, commit="d" * 40, **store):
+        """The impact script's exit status and output, with `store` changed first; `commit` is
+        what is checked out, None when git can't say."""
+        self.store.update(store)
+        (self.root / "store.json").write_text(json.dumps(self.store))
+        (self.root / "gh-calls.jsonl").write_text("")
+        code = coverage_impact.main(list(argv), head_commit=lambda: commit)
+        return code, capsys.readouterr().out if capsys else None
+
+    def calls(self):
+        return [json.loads(line) for line in (self.root / "gh-calls.jsonl").read_text().splitlines()]
+
+
+@pytest.fixture
+def hub(tmp_path, monkeypatch):
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    (stub / "gh").write_text(STUB_GH)
+    (stub / "gh").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("STUB_ROOT", str(tmp_path))
+    return Hub(tmp_path)
+
+
+def test_a_pull_requests_impact_is_masters_last_passing_run_against_its_heads(hub, capsys):
+    code, out = hub.impact("--pr", "7", "--repo", "o/r", capsys=capsys)
+    assert code == 0
+    assert out == "Before: master at aaaaaaaa (run 100). After: this branch at bbbbbbbb (run 200).\n\n" + MOVED
+    listed = ["run", "list", "--repo", "o/r", "--workflow", "tests.yml", "--status", "success",
+              "--limit", "1", "--json", "databaseId,headSha"]  # fmt: skip
+    calls = hub.calls()
+    assert [c[:3] for c in calls] == [["pr", "view", "7"], listed[:3], ["run", "download", "200"],
+                                      listed[:3], ["run", "download", "100"]]  # fmt: skip
+    assert calls[1] == [*listed, "--commit", B]
+    assert calls[3] == [*listed, "--branch", "master", "--event", "push"]
+    assert calls[2][3:7] == ["--repo", "o/r", "--name", "coverage"]
+
+
+def test_the_repository_asked_is_this_one_unless_another_is_named(hub, capsys):
+    hub.impact("--pr", "7", capsys=capsys)
+    assert all(c[c.index("--repo") + 1] == "EpiphanySoft/agents" for c in hub.calls())
+
+
+def test_two_runs_are_compared_by_their_ids(hub, capsys):
+    code, out = hub.impact("100", "200", capsys=capsys)
+    assert out == "Before: master at run 100. After: this branch at run 200.\n\n" + MOVED
+    assert [c[:3] for c in hub.calls()] == [["run", "download", "100"], ["run", "download", "200"]]
+
+
+@pytest.mark.parametrize("store", [{"workflow": False}, {"runs": [run(300, C, conclusion="failure"),
+                                                                 run(200, B, "topic", "pull_request")]}],
+                         ids=["no workflow on master", "no passing run on master"])  # fmt: skip
+def test_with_no_passing_run_on_master_yet_the_heads_figures_stand_alone(hub, capsys, tmp_path, store):
+    made = tmp_path / "totals.json"
+    made.write_text(json.dumps(AFTER))
+    code, out = hub.impact("--local", str(made), capsys=capsys, **store)
+    assert code == 0
+    assert out == ("Before: none yet (master has no tests.yml run that passed). "
+                   "After: this branch at dddddddd (measured locally).\n\n" + ALONE)  # fmt: skip
+    assert [c[:2] for c in hub.calls()] == [["run", "list"]]
+    if store.get("workflow", True):  # the pull request's own run passed: it is read all the same
+        code, out = hub.impact("--pr", "7", capsys=capsys)
+        assert out == ("Before: none yet (master has no tests.yml run that passed). "
+                       "After: this branch at bbbbbbbb (run 200).\n\n" + ALONE)  # fmt: skip
+
+
+def test_a_local_measure_is_set_against_masters_last_passing_run(hub, capsys, tmp_path):
+    made = tmp_path / "totals.json"
+    made.write_text(json.dumps(AFTER))
+    code, out = hub.impact("--local", str(made), capsys=capsys)
+    assert code == 0
+    assert out == "Before: master at aaaaaaaa (run 100). After: this branch at dddddddd (measured locally).\n\n" + MOVED
+    assert [c[:3] for c in hub.calls()] == [["run", "list", "--repo"], ["run", "download", "100"]]
+    code, out = hub.impact("--local", str(made), capsys=capsys, commit=None)
+    assert out == "Before: master at aaaaaaaa (run 100). After: this branch as measured locally.\n\n" + MOVED
+    with pytest.raises(SystemExit, match="no .*missing.json: make it with ci/coverage_report.py run"):
+        hub.impact("--local", str(tmp_path / "missing.json"))
+    made.write_text('{"ci": {"lines": 1}}')
+    with pytest.raises(SystemExit, match="isn't a totals.json of coverage_report.py"):
+        hub.impact("--local", str(made))
+
+
+def test_the_commit_measured_locally_is_the_one_checked_out():
+    sha = coverage_impact.head_commit()
+    assert sha is None or (len(sha) == 40 and set(sha) <= set("0123456789abcdef"))
+
+
+def test_a_refusal_from_gh_is_an_error_never_read_as_no_run_yet(hub, tmp_path):
+    made = tmp_path / "totals.json"
+    made.write_text(json.dumps(AFTER))
+    for argv in (["--local", str(made)], ["--pr", "7"], ["100", "200"]):
+        with pytest.raises(SystemExit, match="coverage_impact: .*gh auth login"):
+            hub.impact(*argv, refuses="To get started with GitHub CLI, please run:  gh auth login")
+
+
+def test_a_head_with_no_passing_run_or_a_run_with_no_totals_is_said(hub):
+    with pytest.raises(SystemExit, match="no tests.yml run that passed on #7's head, cccccccc"):
+        hub.impact("--pr", "7", prs={"7": C})
+    with pytest.raises(SystemExit, match="run 200's coverage artifact can't be had: .*no artifact matches"):
+        hub.impact("--pr", "7", prs={"7": B}, artifacts={})
+    with pytest.raises(SystemExit, match="run 200's coverage artifact has no totals.json"):
+        hub.impact("--pr", "7", artifacts={"200": {"summary.json": {}}})
+
+
+@pytest.mark.parametrize("argv", [[], ["100"], ["100", "200", "300"], ["--pr", "7", "--local"],
+                                  ["--pr", "7", "100", "200"], ["--local", "x.json", "100", "200"]])  # fmt: skip
+def test_one_way_of_naming_what_to_compare_is_asked_for(hub, argv):
+    with pytest.raises(SystemExit) as e:
+        hub.impact(*argv)
+    assert e.value.code == 2 and hub.calls() == []
+
+
+def test_each_band_has_its_mark_and_a_row_needs_half_a_point():
+    marks = {95.0: "⭐", 94.9: "🟢", 80.0: "🟢", 79.9: "🟡", 60.0: "🟡", 59.9: "🔴", 0.0: "🔴", 100.0: "⭐"}
+    assert {p: coverage_impact.mark(p) for p in marks} == marks
+
+    def rows(before, after):
+        made = coverage_impact.table(coverage_impact.areas({"x": before, "y": area(10, 10, 0, 0)}),
+                                     coverage_impact.areas({"x": after, "y": area(10, 10, 0, 0)}))  # fmt: skip
+        return [line.split(" | ")[0].lstrip("| ") for line in made.splitlines()[2:-2]]
+
+    assert rows(area(1000, 500, 10, 5), area(1000, 504, 10, 5)) == ["**all**"]
+    assert rows(area(1000, 500, 10, 5), area(1000, 505, 10, 5)) == ["x", "**all**"]
+    assert rows(area(1000, 500, 10, 5), area(1000, 495, 10, 5)) == ["x", "**all**"]
+    assert rows(area(1000, 500, 1000, 500), area(1000, 500, 1000, 505)) == ["x", "**all**"]
+    assert rows(area(1000, 500, 0, 0), area(1000, 500, 10, 5)) == ["x", "**all**"], "branches where there were none"
