@@ -392,7 +392,7 @@ def _pieces(nodes, values, plural_rule, types, pound):
     def add(piece):
         if isinstance(piece, str) and out and isinstance(out[-1], str):
             out[-1] += piece
-        elif piece != "":
+        else:
             out.append(piece)
 
     for node in nodes:

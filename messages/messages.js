@@ -347,7 +347,7 @@
         const out = [];
         const add = (piece) => {
             if (typeof piece === "string" && out.length && typeof out[out.length - 1] === "string") out[out.length - 1] += piece;
-            else if (piece !== "") out.push(piece);
+            else out.push(piece);
         };
         for (const node of nodes) {
             if (typeof node === "string") add(node);
