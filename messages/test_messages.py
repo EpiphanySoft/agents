@@ -41,7 +41,27 @@ def special(value):
     return float(value["special"]) if isinstance(value, dict) and list(value) == ["special"] else value
 
 
-@pytest.mark.parametrize("case", CASES, ids=[f"{i}:{c['template'][:40]}:{json.dumps(c['values'])[:40]}" for i, c in enumerate(CASES)])
+def case_id(i, case):
+    """A case's id: its place, then the start of its template and of its values, in printable ASCII
+    with no backslash (a "?" for anything else). pytest reads a backslash in an id given to it as an
+    argument as an escape, and writes one for every character outside ASCII, so a test whose id has
+    one can't be chosen by its id: a mutation run, which gives each change its tests by id, then
+    runs none of them."""
+    text = f"{i}:{case['template'][:40]}:{json.dumps(case['values'])[:40]}"
+    return "".join(c if " " <= c <= "~" and c != "\\" else "?" for c in text)
+
+
+CASE_IDS = [case_id(i, case) for i, case in enumerate(CASES)]
+
+
+def test_every_cases_id_can_be_given_to_pytest_as_an_argument():
+    assert len(set(CASE_IDS)) == len(CASES)
+    for name in CASE_IDS:
+        assert name.isascii() and name.isprintable() and "\\" not in name, name
+    assert case_id(7, {"template": "a\\b \u0661\n", "values": {"n": "\u0661\n"}}) == '7:a?b ??:{"n": "?u0661?n"}'
+
+
+@pytest.mark.parametrize("case", CASES, ids=CASE_IDS)
 def test_python_makes_each_case(case):
     """Each case as a table of one message, loaded with the case's tags and types: a template the
     table refuses when it loads and values it refuses when asked are both the case's error."""
