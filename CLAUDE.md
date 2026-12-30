@@ -364,10 +364,26 @@ an action that fails or is refused (an error, a refusal, a toast); the last cove
     without a test changing.
 - **One table of codes to templates** holds every message's words; a call site names a code and its
     values and never builds words. The templates are a subset of ICU MessageFormat (`{name}`,
-    `{n, plural, one {…} other {…}}`, `{x, select, … other {…}}`), made into words by the adjacent
-    `messages/messages.py` and `messages/messages.js`, both held to `messages/cases.json`. A project
-    copies the one it needs into its own source, since an app's build doesn't ship this submodule,
-    and keeps a test that its copy matches the one at its pin.
+    `{n, plural, one {…} other {…}}`, `{x, select, … other {…}}`) with FormatJS's tags
+    (`<name>…</name>`), made into words by the adjacent `messages/messages.py` and
+    `messages/messages.js`, both held to `messages/cases.json`. A project copies the one it needs
+    into its own source, since an app's build doesn't ship this submodule, and keeps a test that
+    its copy matches the one at its pin.
+- **What a screen draws its own way comes in parts** (`format_parts`, beside `format`'s one text).
+    A value is its own piece: an amount masked or colored by its sign, a name as a link. A tag
+    marks the words a component shows, as in
+    `Sync failed: credentials expired (<fix>Change Credentials</fix>)`: FormatJS's rich-text
+    syntax, which is its extension, not ICU's own. A tag is a name with no attributes, and the
+    screen maps each name to a component (a link that opens a dialog, a warning's color); what a
+    link needs comes from that mapping or a value, never the template. A tag no screen maps is an
+    error when the table loads. The one text drops the tags and keeps their words (a log, a mail's
+    text body, an API's words).
+- **A message's words are text, never markup.** A template holds no markup, only tag names, and a
+    value is never read as either: `<script>alert(1)</script>` given as a value is shown as those
+    characters. Every piece goes to the screen as text (a text node, the framework's own escaping),
+    never through an HTML sink (`innerHTML`, `dangerouslySetInnerHTML`). A QML `Text` that shows a
+    message sets `textFormat: Text.PlainText`, since QML's default reads HTML-like text. What
+    writes HTML (a mail's HTML body) escapes every piece as it writes it.
 - **Contractions** ("can't", "isn't") are each project's choice: its owner is asked, and the answer
     is recorded in the app's requirements.
 - **The app never names itself as the speaker**, in any message it shows (errors, alerts, status

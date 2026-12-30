@@ -6,11 +6,42 @@ The subset:
     {name}                                  the value, as text
     {n, plural, =0 {...} one {...} other {...}}   by exact value, then plural category; # inside is n
     {x, select, a {...} b {...} other {...}}      by the value as text
+    <name>...</name>                        a tag: its words, marked for the screen that shows them
     ''                                      a literal '
-    '{' ... '}' (or '#' in a plural)        a quoted literal, as ICU's default apostrophe mode reads it
-Any other ' is a literal ' ("can't"). Every plural and select has an `other` case. A value missing
-from the values given is an error, never a blank. A number is shown as JavaScript's String() shows it
-(2.0 as "2"), so both sides make the same words.
+    '{' ... '}', '<' (or '#' in a plural)   a quoted literal, as ICU's default apostrophe mode reads it
+A ' starts a quote only before a character that needs one ({, }, <, and # in a plural); any other '
+is a literal ' ("can't"), so only a ' meant literally before one of those is written ''. Every
+plural and select has an `other` case. A value missing from the values given is an error, never a
+blank. A number is shown as JavaScript's String() shows it (2.0 as "2"), so both sides make the
+same words.
+
+Tags are FormatJS's rich text (intl-messageformat), an extension, not ICU's own: a name between
+< and >, with no attributes, closed by </name>, around words, values and other tags. A template
+holds no markup, only these names: what a tag looks like or does (a link that opens a dialog, a
+warning's color) is the screen's, which maps each name to a component and takes what a link needs
+from that mapping or a value. The table is given the names its screens map (`tags`), and a
+template with any other tag fails when the table loads. A literal < is quoted ('<'); a > alone is
+text.
+
+`format` gives the words as one text, the tags dropped and their words kept (for a log, a mail's
+text body, an API's words). `format_parts` gives them in pieces, for a screen that draws a value
+its own way (an amount colored by its sign, a name as a link) or maps the tags:
+    "text"                                  the template's own words
+    {"value": name, "text": "..."}          a value, as the text `format` shows
+    {"tag": name, "parts": [...]}           a tag, holding its own pieces
+
+    m = Messages({"sync-failed": "Sync failed: {cause} (<fix>Change Credentials</fix>)"}, tags=["fix"])
+    m.format("sync-failed", {"cause": "credentials expired"})
+        # "Sync failed: credentials expired (Change Credentials)"
+    m.format_parts("sync-failed", {"cause": "credentials expired"})
+        # ["Sync failed: ", {"value": "cause", "text": "credentials expired"}, " (",
+        #  {"tag": "fix", "parts": ["Change Credentials"]}, ")"]
+
+The output is text, never markup. A value is never read as a template or as a tag: a value
+"<script>alert(1)</script>" comes out as those characters. So every piece goes to the screen as
+text (a text node, the framework's own escaping; in QML a Text with `textFormat: Text.PlainText`,
+since its default reads HTML-like text), never through an HTML sink, and what writes HTML (a mail's
+HTML body) escapes each piece as it writes it.
 
 Plural categories come from `plural_rule`, English's by default (one for 1, other otherwise): the
 standard library has no CLDR data. A project in another language passes its own rule, as
@@ -43,11 +74,13 @@ def english_plural(n):
 
 
 def parse(template):
-    """The template's nodes: text, ("arg", name), ("plural"|"select", name, {key: nodes}), and the
-    plural's # mark. Raises MessageError for a template outside the subset."""
+    """The template's nodes: text, ("arg", name), ("plural"|"select", name, {key: nodes}),
+    ("tag", name, nodes), and the plural's # mark. Raises MessageError for a template outside the
+    subset."""
     nodes, i = _nodes(template, 0, False)
     if i != len(template):
-        raise MessageError(f"unmatched '}}' at {i} in {template!r}")
+        what = "'}'" if template[i] == "}" else "closing tag"
+        raise MessageError(f"unmatched {what} at {i} in {template!r}")
     return nodes
 
 
@@ -58,6 +91,8 @@ def _skip(s, i):
 
 
 def _nodes(s, i, in_plural):
+    """The nodes from s[i] up to where they end: the text's end, a } or a closing tag, which is the
+    caller's to match."""
     nodes, text, n = [], [], len(s)
     while i < n:
         c = s[i]
@@ -66,7 +101,7 @@ def _nodes(s, i, in_plural):
                 text.append("'")
                 i += 2
                 continue
-            if i + 1 < n and (s[i + 1] in "{}" or (in_plural and s[i + 1] == "#")):
+            if i + 1 < n and (s[i + 1] in "{}<" or (in_plural and s[i + 1] == "#")):
                 j = i + 1
                 while True:
                     if j >= n:
@@ -89,8 +124,14 @@ def _nodes(s, i, in_plural):
                 text = []
             node, i = _argument(s, i + 1, in_plural)
             nodes.append(node)
-        elif c == "}":
+        elif c == "}" or s.startswith("</", i):
             break
+        elif c == "<":
+            if text:
+                nodes.append("".join(text))
+                text = []
+            node, i = _tag(s, i, in_plural)
+            nodes.append(node)
         elif c == "#" and in_plural:
             if text:
                 nodes.append("".join(text))
@@ -103,6 +144,18 @@ def _nodes(s, i, in_plural):
     if text:
         nodes.append("".join(text))
     return nodes, i
+
+
+def _tag(s, i, in_plural):
+    m = _NAME.match(s, i + 1)
+    if not m or not s.startswith(">", m.end()):
+        raise MessageError(f"'<' at {i} starts no tag in {s!r} (a literal < is quoted: '<')")
+    name = m.group()
+    sub, j = _nodes(s, m.end() + 1, in_plural)
+    close = f"</{name}>"
+    if not s.startswith(close, j):
+        raise MessageError(f"tag <{name}> at {i} has no {close} where it ends in {s!r}")
+    return ("tag", name, sub), j + len(close)
 
 
 def _argument(s, i, in_plural):
@@ -153,6 +206,26 @@ def _argument(s, i, in_plural):
     return (kind, name, options), i + 1
 
 
+def _checked(template, tags):
+    """The template's nodes, every tag in them one of `tags`."""
+    nodes = parse(template)
+    unmapped = sorted(_tags(nodes, set()) - set(tags))
+    if unmapped:
+        raise MessageError(f"tag <{unmapped[0]}> isn't one of the table's tags in {template!r}")
+    return nodes
+
+
+def _tags(nodes, found):
+    for node in nodes:
+        if isinstance(node, tuple) and node[0] == "tag":
+            found.add(node[1])
+            _tags(node[2], found)
+        elif isinstance(node, tuple) and node[0] != "arg":
+            for sub in node[2].values():
+                _tags(sub, found)
+    return found
+
+
 def _number(n):
     """A number as JavaScript's String() shows it, for the plain numbers a message holds."""
     if isinstance(n, float) and n.is_integer():
@@ -172,15 +245,26 @@ def _value(values, name):
     return values[name]
 
 
-def _format(nodes, values, plural_rule, number):
+def _pieces(nodes, values, plural_rule, pound):
+    """The nodes' pieces for these values: text, {"value", "text"} and {"tag", "parts"}, text beside
+    text made one piece. `pound` is the (name, number) of the plural a # stands for."""
     out = []
+
+    def add(piece):
+        if isinstance(piece, str) and out and isinstance(out[-1], str):
+            out[-1] += piece
+        elif piece != "":
+            out.append(piece)
+
     for node in nodes:
         if isinstance(node, str):
-            out.append(node)
+            add(node)
         elif node is _POUND:
-            out.append(_number(number))
+            add({"value": pound[0], "text": _number(pound[1])})
         elif node[0] == "arg":
-            out.append(_text(_value(values, node[1])))
+            add({"value": node[1], "text": _text(_value(values, node[1]))})
+        elif node[0] == "tag":
+            add({"tag": node[1], "parts": _pieces(node[2], values, plural_rule, pound)})
         elif node[0] == "plural":
             n = _value(values, node[1])
             if isinstance(n, bool) or not isinstance(n, (int, float)):
@@ -188,17 +272,27 @@ def _format(nodes, values, plural_rule, number):
             options = node[2]
             exact = next((k for k in options if k.startswith("=") and float(k[1:]) == n), None)
             key = exact or plural_rule(n)
-            out.append(_format(options.get(key, options["other"]), values, plural_rule, n))
+            for piece in _pieces(options.get(key, options["other"]), values, plural_rule, (node[1], n)):
+                add(piece)
         else:
             options = node[2]
             key = _text(_value(values, node[1]))
-            out.append(_format(options.get(key, options["other"]), values, plural_rule, number))
-    return "".join(out)
+            for piece in _pieces(options.get(key, options["other"]), values, plural_rule, pound):
+                add(piece)
+    return out
+
+
+def _joined(pieces):
+    """The pieces' words as one text: the tags dropped, their words kept."""
+    return "".join(p if isinstance(p, str) else p["text"] if "text" in p else _joined(p["parts"])
+                   for p in pieces)  # fmt: skip
 
 
 def _names(nodes, found):
     for node in nodes:
-        if isinstance(node, tuple):
+        if isinstance(node, tuple) and node[0] == "tag":
+            _names(node[2], found)
+        elif isinstance(node, tuple):
             found.add(node[1])
             if node[0] != "arg":
                 for sub in node[2].values():
@@ -206,30 +300,36 @@ def _names(nodes, found):
     return found
 
 
-def format_template(template, values=None, plural_rule=english_plural):
-    """The template's words for these values."""
-    return _format(parse(template), values or {}, plural_rule, None)
+def format_template(template, values=None, plural_rule=english_plural, tags=()):
+    """The template's words for these values, as one text."""
+    return _joined(_pieces(_checked(template, tags), values or {}, plural_rule, None))
 
 
 class Messages:
     """A project's table of codes to templates. Every template is parsed when the table is loaded, so
-    a bad one fails at once (and in the project's test that loads it), not when it is first shown."""
+    a bad one fails at once (and in the project's test that loads it), not when it is first shown.
+    `tags` are the tag names the project's screens map: a template with any other fails then too."""
 
-    def __init__(self, table, plural_rule=english_plural):
+    def __init__(self, table, plural_rule=english_plural, tags=()):
         self._plural_rule = plural_rule
         self._parsed = {}
         for code, template in table.items():
             try:
-                self._parsed[code] = parse(template)
+                self._parsed[code] = _checked(template, tags)
             except MessageError as e:
                 raise MessageError(f"{code}: {e}") from None
 
     def format(self, code, values=None):
-        """The words for this code and values."""
+        """The words for this code and values, as one text: the tags dropped, their words kept."""
+        return _joined(self.format_parts(code, values))
+
+    def format_parts(self, code, values=None):
+        """The words for this code and values in pieces: text, {"value": name, "text": ...} for a
+        value and {"tag": name, "parts": [...]} for a tag. Text, never markup: see the top."""
         if code not in self._parsed:
             raise MessageError(f"no message {code!r}")
         try:
-            return _format(self._parsed[code], values or {}, self._plural_rule, None)
+            return _pieces(self._parsed[code], values or {}, self._plural_rule, None)
         except MessageError as e:
             raise MessageError(f"{code}: {e}") from None
 
