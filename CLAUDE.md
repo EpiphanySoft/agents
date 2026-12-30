@@ -331,13 +331,18 @@ stay as they are spelled (an API's `ERROR_CANCELLED`, a product's own name).
 
 # Messages an app shows
 
-What a program shows its user when a value is wrong or an action fails (an error, a refusal, a
-toast) follows these rules:
+What a program shows its user follows these rules. The first ones are for a value that is wrong or
+an action that fails or is refused (an error, a refusal, a toast); the last covers every message.
 
-- **A value the screen can highlight** (a field with a red border, under its label): the message
-    speaks of the value and says what a correct one looks like, since the label is already beside
-    it: "Value must be less than 10", "Value must be greater than 2", "Address must start with
-    https://, ssh:// or user@", "Address must be a git repository root URL (ending in .git)".
+- **Which form: can the screen point at the value to change?** When the fix is to change a value,
+    the message is on that value's field, which is highlighted (a red border), in the field form
+    below; for a relation between values, on the one to change, most often the one that depends on
+    the other ("End date must be on or after the start date"). When no field is to blame, the
+    message takes the action form.
+- **The field form**: the message speaks of the value and says what a correct one looks like,
+    since the label is already beside it: "Value must be less than 10", "Value must be greater than
+    2", "Address must start with https://, ssh:// or user@", "Address must be a git repository root
+    URL (ending in .git)".
 - **A message detached from its value** (an info bar, a toast, a row's problem): the same, with the
     label that ties it to the value: "Trust address must be a git repository root URL (ending in
     .git)".
@@ -345,13 +350,25 @@ toast) follows these rules:
     never reveals the next. Where one fault hides others (a form that can't be read), the faults that
     don't depend on it are still shown.
 - **A required value that is missing** is that item's only error, "Value is required": there is no
-    value to check further.
-- **A message about no single value** (an action that failed) is "<thing> <state>: <cause>
-    (<action>)": "Update not installed: downloaded setup missing (update again)".
+    value to check further. A value required only under a condition names it when the screen doesn't
+    show it already ("Reason is required to explain a balance adjustment"); a field that appears only
+    under its condition says "Reason is required".
+- **The action form**, for an action that failed or was refused before it started:
+    "<thing> <state>: <cause> (<remedy>)": "Update not installed: downloaded setup missing (update
+    again)". The remedy is what the reader can do about it, and is left out when there is none: never
+    a filler such as "(try again later)" or "(contact an admin)" unless that is the remedy.
 - **What works, not what doesn't**: a limit's message names the limit ("must be less than 254
     characters"), never what the value is over.
-- **The app never names itself as the speaker**: its reader is in it. Its name stays where it names
-    the product: a button or a title that acts on it, its own row, its log.
+- **Each problem has a stable code** (`name-required`, `name-too-long`), from which its words are
+    made: code and tests tell problems apart by the code, so the words can change, or be translated,
+    without a test changing.
+- **Contractions** ("can't", "isn't") are each project's choice: its owner is asked, and the answer
+    is recorded in the app's requirements.
+- **The app never names itself as the speaker**, in any message it shows (errors, alerts, status
+    lines, confirmations, emails): its reader is in it. Its name stays where it names the product (a
+    button or a title that acts on it, its own row, its log), and where the app's requirements list an
+    exception of its own (an email subject that starts with the app's name, so its mail can be
+    filtered).
 
 # Message timestamps
 
