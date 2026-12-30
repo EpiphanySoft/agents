@@ -21,7 +21,7 @@ const TYPES = {
 // A row of cases.json's "numbers" as a case: its number through {n, number} with its style.
 function numbered(row) {
     const c = {template: "style" in row ? `{n, number, ${row.style}}` : "{n, number}", values: {n: row.number}};
-    if (row.error) return {...c, error: true};
+    if ("error" in row) return {...c, error: row.error};
     return {...c, text: row.text, parts: [{value: "n", text: row.text, type: "number"}]};
 }
 const cases = data.cases.concat(data.numbers.map(numbered));
@@ -33,7 +33,8 @@ function special(value) {
 }
 
 // Each case as a table of one message, loaded with the case's tags and types: a template the table
-// refuses when it loads and values it refuses when asked are both the case's error.
+// refuses when it loads and values it refuses when asked are both the case's error, in the case's
+// words: what each message starts with, a " read as a ', after the code a table puts first.
 for (const c of cases) {
     const label = JSON.stringify(c.template) + " " + JSON.stringify(c.values);
     const given = {tags: c.tags, types: Object.fromEntries((c.types || []).map((name) => [name, TYPES[name]]))};
@@ -48,8 +49,13 @@ for (const c of cases) {
             return undefined;
         }
     });
-    if (c.error) {
+    if ("error" in c) {
+        const starts = ["case: " + c.error, "case: " + c.error, c.error];
         if (refused.length !== made.length) failures.push(`${label}: made ${JSON.stringify(made)}, expected an error from each`);
+        else if (typeof c.error !== "string" || !c.error) failures.push(`${label}: its "error" is the refusal's words, not ${JSON.stringify(c.error)}`);
+        else refused.forEach((message, k) => {
+            if (!message.replace(/"/g, "'").startsWith(starts[k])) failures.push(`${label}: refused with ${JSON.stringify(message)}, expected ${JSON.stringify(starts[k])}`);
+        });
     } else if (refused.length) failures.push(`${label}: refused (${refused[0]}), expected ${JSON.stringify(c.text)}`);
     else if (made[0] !== c.text) failures.push(`${label}: made ${JSON.stringify(made[0])}, expected ${JSON.stringify(c.text)}`);
     else if (!same(made[1], c.parts)) failures.push(`${label}: made the parts ${JSON.stringify(made[1])}, expected ${JSON.stringify(c.parts)}`);

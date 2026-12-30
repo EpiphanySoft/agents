@@ -6,13 +6,13 @@ import os
 import shutil
 import subprocess
 import sys
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal
 
 import pytest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from messages import MessageError, Messages, format_template  # noqa: E402
+from messages import MessageError, Messages, english_plural, format_template, parse  # noqa: E402
 
 DATA = json.load(open(os.path.join(HERE, "cases.json"), encoding="utf-8"))
 
@@ -28,8 +28,8 @@ def numbered(row):
     """A row of cases.json's "numbers" as a case: its number through {n, number} with its style."""
     case = {"template": "{n, number, %s}" % row["style"] if "style" in row else "{n, number}",
             "values": {"n": row["number"]}}  # fmt: skip
-    if row.get("error"):
-        return {**case, "error": True}
+    if "error" in row:
+        return {**case, "error": row["error"]}
     return {**case, "text": row["text"], "parts": [{"value": "n", "text": row["text"], "type": "number"}]}
 
 
@@ -41,23 +41,48 @@ def special(value):
     return float(value["special"]) if isinstance(value, dict) and list(value) == ["special"] else value
 
 
-@pytest.mark.parametrize("case", CASES, ids=[f"{i}:{c['template'][:40]}:{json.dumps(c['values'])[:40]}" for i, c in enumerate(CASES)])
+def case_id(i, case):
+    """A case's id: its place, then the start of its template and of its values, in printable ASCII
+    with no backslash (a "?" for anything else). pytest reads a backslash in an id given to it as an
+    argument as an escape, and writes one for every character outside ASCII, so a test whose id has
+    one can't be chosen by its id: a mutation run, which gives each change its tests by id, then
+    runs none of them."""
+    text = f"{i}:{case['template'][:40]}:{json.dumps(case['values'])[:40]}"
+    return "".join(c if " " <= c <= "~" and c != "\\" else "?" for c in text)
+
+
+CASE_IDS = [case_id(i, case) for i, case in enumerate(CASES)]
+
+
+def test_every_cases_id_can_be_given_to_pytest_as_an_argument():
+    assert len(set(CASE_IDS)) == len(CASES)
+    for name in CASE_IDS:
+        assert name.isascii() and name.isprintable() and "\\" not in name, name
+    assert case_id(7, {"template": "a\\b \u0661\n", "values": {"n": "\u0661\n"}}) == '7:a?b ??:{"n": "?u0661?n"}'
+
+
+def refusal(make):
+    """The message of the MessageError `make` ends with, a " read as a ', as a case's "error" is."""
+    with pytest.raises(MessageError) as refused:
+        make()
+    return str(refused.value).replace('"', "'")
+
+
+@pytest.mark.parametrize("case", CASES, ids=CASE_IDS)
 def test_python_makes_each_case(case):
     """Each case as a table of one message, loaded with the case's tags and types: a template the
-    table refuses when it loads and values it refuses when asked are both the case's error."""
+    table refuses when it loads and values it refuses when asked are both the case's error, in the
+    case's words, which a table puts its code before."""
     given = {"tags": case.get("tags", ()), "types": {name: TYPES[name] for name in case.get("types", ())}}
     values = {name: special(value) for name, value in case["values"].items()}
 
     def table():
         return Messages({"case": case["template"]}, **given)
 
-    if case.get("error"):
-        with pytest.raises(MessageError):
-            table().format("case", values)
-        with pytest.raises(MessageError):
-            table().format_parts("case", values)
-        with pytest.raises(MessageError):
-            format_template(case["template"], values, **given)
+    if "error" in case:
+        assert refusal(lambda: table().format("case", values)).startswith("case: " + case["error"])
+        assert refusal(lambda: table().format_parts("case", values)).startswith("case: " + case["error"])
+        assert refusal(lambda: format_template(case["template"], values, **given)).startswith(case["error"])
     else:
         assert table().format("case", values) == case["text"]
         assert table().format_parts("case", values) == case["parts"]
@@ -72,6 +97,9 @@ def test_every_case_that_makes_text_says_its_parts_and_the_parts_join_to_the_tex
         assert ("error" in case) != ("text" in case and "parts" in case), case["template"]
         if "parts" in case:
             assert joined(case["parts"]) == case["text"], case["template"]
+        else:  # the refusal's words, whole: a " in them would never match (it is read as a ')
+            words = case["error"]
+            assert isinstance(words, str) and words and words == words.strip() and '"' not in words, case["template"]
 
 
 def test_a_table_checks_every_template_when_loaded_and_names_the_code_in_its_errors():
@@ -155,11 +183,31 @@ def test_pythons_own_numbers_follow_the_same_rules():
     long = "1" + "0" * 5000  # more digits than int() takes from a string
     assert number(long) == number(Decimal(long)) == "100" + ",000" * 1666
     assert number(long + ".5", "::precision-integer rounding-mode-half-up") == "100" + ",000" * 1665 + ",001"
+    vast = "1" + "0" * 1_000_000  # past the largest exponent a decimal context has unless given more (999999)
+    assert number(vast + ".5", "::precision-integer rounding-mode-half-up") == "10" + ",000" * 333_332 + ",001"
     assert format_template("{n}", {"n": Decimal("1234.50")}) == "1234.50"
     assert format_template("{n}", {"n": Decimal("1E+3")}) == "1000"
     # the float's shortest form, never its binary value: 0.1 + 0.2 isn't 0.3, and says so
     assert number(0.1 + 0.2) == "0.30000000000000004" and number(0.1 + 0.2, "::.00") == "0.30"
     assert number(5e-324, "::.##") == "0" and number(5e-324).startswith("0." + "0" * 323 + "5")
+
+
+def test_englishs_plural_rule_names_one_for_1_and_other_for_the_rest():
+    assert [english_plural(n) for n in (1, 1.0, 0, 2, 1.5, -1)] == ["one", "one", "other", "other", "other", "other"]
+
+
+def test_parse_gives_the_templates_nodes_as_its_docstring_names_them():
+    assert parse("a {b} c") == ["a ", ("arg", "b"), " c"]
+    assert parse("{n, number}{d, date, short}") == [("typed", "n", "number", None, None), ("typed", "d", "date", "short", None)]
+    # a skeleton's places: the least, the most, the rounding
+    assert parse("{n, number, ::.0# rounding-mode-half-up}") == [("typed", "n", "number", "::.0# rounding-mode-half-up", (1, 2, ROUND_HALF_UP))]
+    assert parse("{n, number, ::precision-integer}") == [("typed", "n", "number", "::precision-integer", (0, 0, ROUND_HALF_EVEN))]
+    assert parse("<b>{k, select, a {x} other {}}</b>") == [("tag", "b", [("select", "k", {"a": ["x"], "other": []})])]
+    (kind, name, cases), = parse("{n, plural, =0 {none} other {# left}}")
+    mark, words = cases["other"]
+    assert (kind, name, cases["=0"], words) == ("plural", "n", ["none"], " left")
+    assert not isinstance(mark, (str, tuple)), "a plural's # is a mark of its own, neither text nor an argument"
+    assert parse("# left") == ["# left"], "outside a plural a # is text"
 
 
 def test_another_languages_plural_rule_is_used():

@@ -12,6 +12,11 @@ Personal Claude configuration (`CLAUDE.md`, shared hooks, and the scripts), and 
 
 And beside them:
 
-- `messages/`: a message's words made from its code, in a subset of ICU MessageFormat, as one text or in parts (each value its own piece, each tag holding its pieces) for a screen that draws them its own way; text, never markup. Numbers are grouped and rounded on their decimal digits, the same by both, and a project's own types are written by its functions: `messages.py` and `messages.js`, both held to `cases.json`.
+- `messages/`: a message's words made from its code, in a subset of ICU MessageFormat, as one text or in parts (each value its own piece, each tag holding its pieces) for a screen that draws them its own way; text, never markup. Numbers are grouped and rounded on their decimal digits, the same by both, and a project's own types are written by its functions: `messages.py` and `messages.js`, both held to `cases.json`, which gives each refusal's words too.
+- `mutation/`: the mutation records (`skills/mutation`, "The records") of the area `messages`, which is `messages/messages.py`: its first run (`baseline-messages.json`), that run's survivors (`survivors/messages.json`) and the settled run (`messages.json`), with the equivalents left and why. A record's `made` says how its run was made, to make it again when `messages.py` changes.
 - `.github/workflows/tests.yml`: every test here, on each pull request and push to master, with what the tests reach measured.
 - `ci/`: that measure. `coverage_report.py` runs the tests measured (the Python by coverage.py, the JavaScript by node's own V8 coverage) and totals the lines and branches reached by area: each skill, `messages`, `ci`. `coverage_impact.py` makes, from two of those totals, the "Test coverage impact" table a pull request's description ends with: the areas the pull request set out to change, moved or not (`--area`), any other area that moved, a subtotal for each group of areas a project's `totals.json` names, and the total. It reads this repository's runs, or any project's (`--repo`, `--workflow`, `--artifact`), and for a head whose run passed by `skills/pr-stack`'s CI shortcut, which measures nothing, the run that tested its tree.
+
+## License
+
+MIT, in `LICENSE` (copyright EpiphanySoft): the terms a project cites for a file it copies from here, such as `messages/messages.py`.
