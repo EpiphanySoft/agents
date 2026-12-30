@@ -1,0 +1,266 @@
+{
+  "name": "messages",
+  "made": {
+    "run": "local",
+    "commit": "d970e4fd09b66ad702cfd347dfbcb87c6accbb99",
+    "mutmut": "3.8.1",
+    "how": "mutmut run --max-children 4, in a tree of the commit's messages/ alone (git archive), its folder named messages so that messages.py is mutmut's source; pyproject.toml there: [tool.mutmut] source_paths and only_mutate [\"messages.py\"], pytest_add_cli_args_test_selection [\"test_messages.py\"], pytest_add_cli_args [\"-p\", \"no:cacheprovider\"], process_isolation \"forkserver\", also_copy [\"cases.json\", \"messages.js\", \"test_cases.js\"]"
+  },
+  "area": "messages",
+  "dropped": [],
+  "crashed": [],
+  "first": {
+    "killed": 784,
+    "timeout": 9,
+    "survived": 78,
+    "no tests": 0,
+    "crashed": 0,
+    "not run": 0,
+    "files": {
+      "messages/messages.py": {
+        "killed": 784,
+        "timeout": 9,
+        "survived": 78,
+        "no tests": 0,
+        "crashed": 0,
+        "not run": 0
+      }
+    }
+  },
+  "modules": [
+    "messages/messages.py"
+  ],
+  "first_content": {
+    "messages/messages.py": "5328c032b5f0856b813f8d80ee98c178f442351f"
+  },
+  "last": {
+    "killed": 844,
+    "timeout": 10,
+    "survived": 17,
+    "no tests": 0,
+    "crashed": 0,
+    "not run": 0,
+    "files": {
+      "messages/messages.py": {
+        "killed": 844,
+        "timeout": 10,
+        "survived": 17,
+        "no tests": 0,
+        "crashed": 0,
+        "not run": 0
+      }
+    }
+  },
+  "pr": null,
+  "found": [],
+  "equivalent": 17,
+  "equivalents": [
+    {
+      "name": "messages.x_parse__mutmut_4",
+      "function": "parse",
+      "line": 116,
+      "removed": [
+        "    nodes, i = _nodes(template, 0, False)"
+      ],
+      "added": [
+        "    nodes, i = _nodes(template, 0, None)"
+      ],
+      "why": "in_plural is only ever tested for truth, and None is as false as False: no template parses differently"
+    },
+    {
+      "name": "messages.x__typed__mutmut_18",
+      "function": "_typed",
+      "line": 252,
+      "removed": [
+        "        style = s[i + 1 : len(s) if end < 0 else end].strip()"
+      ],
+      "added": [
+        "        style = s[i + 1 : len(s) if end <= 0 else end].strip()"
+      ],
+      "why": "end is where a } is found from i, which is past the argument's name and type, or -1: never 0, so this is end < 0"
+    },
+    {
+      "name": "messages.x__typed__mutmut_19",
+      "function": "_typed",
+      "line": 252,
+      "removed": [
+        "        style = s[i + 1 : len(s) if end < 0 else end].strip()"
+      ],
+      "added": [
+        "        style = s[i + 1 : len(s) if end < 1 else end].strip()"
+      ],
+      "why": "end is where a } is found from i, which is past the argument's name and type, or -1: never 0, so this is end < 0"
+    },
+    {
+      "name": "messages.x__typed__mutmut_29",
+      "function": "_typed",
+      "line": 256,
+      "removed": [
+        "    if not 0 <= i < len(s) or s[i] != \"}\":"
+      ],
+      "added": [
+        "    if not 1 <= i < len(s) or s[i] != \"}\":"
+      ],
+      "why": "i is past the argument's name and type, or -1 where no } closes a style: never 0, so this is 0 <= i"
+    },
+    {
+      "name": "messages.x__typed__mutmut_30",
+      "function": "_typed",
+      "line": 256,
+      "removed": [
+        "    if not 0 <= i < len(s) or s[i] != \"}\":"
+      ],
+      "added": [
+        "    if not 0 < i < len(s) or s[i] != \"}\":"
+      ],
+      "why": "i is past the argument's name and type, or -1 where no } closes a style: never 0, so this is 0 <= i"
+    },
+    {
+      "name": "messages.x__digits__mutmut_9",
+      "function": "_digits",
+      "line": 329,
+      "removed": [
+        "    if n != n or n in (float(\"inf\"), float(\"-inf\")):"
+      ],
+      "added": [
+        "    if n != n or n in (float(\"INF\"), float(\"-inf\")):"
+      ],
+      "why": "float() reads \"INF\" as it reads \"inf\": the same value"
+    },
+    {
+      "name": "messages.x__digits__mutmut_12",
+      "function": "_digits",
+      "line": 329,
+      "removed": [
+        "    if n != n or n in (float(\"inf\"), float(\"-inf\")):"
+      ],
+      "added": [
+        "    if n != n or n in (float(\"inf\"), float(\"-INF\")):"
+      ],
+      "why": "float() reads \"INF\" as it reads \"inf\": the same value"
+    },
+    {
+      "name": "messages.x__decimal__mutmut_8",
+      "function": "_decimal",
+      "line": 347,
+      "removed": [
+        "    return format(d, \"f\")"
+      ],
+      "added": [
+        "    return format(d, \"F\")"
+      ],
+      "why": "format's \"F\" differs from \"f\" only in how it writes NaN and the infinities, and the number is finite here"
+    },
+    {
+      "name": "messages.x__number__mutmut_15",
+      "function": "_number",
+      "line": 359,
+      "removed": [
+        "        room = Context(prec=len(s) + most + 1, Emax=MAX_EMAX, Emin=MIN_EMIN)"
+      ],
+      "added": [
+        "        room = Context(prec=len(s) + most + 1, Emax=MAX_EMAX, Emin=None)"
+      ],
+      "why": "quantize refuses a result whose exponent is below Emin - prec + 1; the result's is minus the skeleton's places and prec is more than those, so a context's default Emin (-999999) is never reached (tried with a million places)"
+    },
+    {
+      "name": "messages.x__number__mutmut_18",
+      "function": "_number",
+      "line": 359,
+      "removed": [
+        "        room = Context(prec=len(s) + most + 1, Emax=MAX_EMAX, Emin=MIN_EMIN)"
+      ],
+      "added": [
+        "        room = Context(prec=len(s) + most + 1, Emax=MAX_EMAX, )"
+      ],
+      "why": "quantize refuses a result whose exponent is below Emin - prec + 1; the result's is minus the skeleton's places and prec is more than those, so a context's default Emin (-999999) is never reached (tried with a million places)"
+    },
+    {
+      "name": "messages.x__number__mutmut_21",
+      "function": "_number",
+      "line": 359,
+      "removed": [
+        "        room = Context(prec=len(s) + most + 1, Emax=MAX_EMAX, Emin=MIN_EMIN)"
+      ],
+      "added": [
+        "        room = Context(prec=len(s) + most + 2, Emax=MAX_EMAX, Emin=MIN_EMIN)"
+      ],
+      "why": "one more digit of precision than every digit needs changes no result: quantize refuses only a result longer than prec"
+    },
+    {
+      "name": "messages.x__number__mutmut_31",
+      "function": "_number",
+      "line": 360,
+      "removed": [
+        "        rounded = Decimal(s).quantize(Decimal((0, (1,), -most)), rounding=rounding, context=room)"
+      ],
+      "added": [
+        "        rounded = Decimal(s).quantize(Decimal((1, (1,), -most)), rounding=rounding, context=room)"
+      ],
+      "why": "quantize reads only the exponent of its argument: neither its sign nor its digit changes a result"
+    },
+    {
+      "name": "messages.x__number__mutmut_32",
+      "function": "_number",
+      "line": 360,
+      "removed": [
+        "        rounded = Decimal(s).quantize(Decimal((0, (1,), -most)), rounding=rounding, context=room)"
+      ],
+      "added": [
+        "        rounded = Decimal(s).quantize(Decimal((0, (2,), -most)), rounding=rounding, context=room)"
+      ],
+      "why": "quantize reads only the exponent of its argument: neither its sign nor its digit changes a result"
+    },
+    {
+      "name": "messages.x__number__mutmut_42",
+      "function": "_number",
+      "line": 361,
+      "removed": [
+        "        whole, _, fraction = format(rounded, \"f\").partition(\".\")"
+      ],
+      "added": [
+        "        whole, _, fraction = format(rounded, \"F\").partition(\".\")"
+      ],
+      "why": "format's \"F\" differs from \"f\" only in how it writes NaN and the infinities, and the number is finite here"
+    },
+    {
+      "name": "messages.x__number__mutmut_48",
+      "function": "_number",
+      "line": 362,
+      "removed": [
+        "        fraction = fraction[:least] + fraction[least:].rstrip(\"0\")"
+      ],
+      "added": [
+        "        fraction = fraction[:least] + fraction[least:].rstrip(\"XX0XX\")"
+      ],
+      "why": "strip, lstrip and rstrip take a set of characters, and the text is digits only: an X in the set strips nothing more"
+    },
+    {
+      "name": "messages.x__number__mutmut_62",
+      "function": "_number",
+      "line": 365,
+      "removed": [
+        "    whole = whole.lstrip(\"0\") or \"0\""
+      ],
+      "added": [
+        "    whole = whole.lstrip(\"XX0XX\") or \"0\""
+      ],
+      "why": "strip, lstrip and rstrip take a set of characters, and the text is digits only: an X in the set strips nothing more"
+    },
+    {
+      "name": "messages.x__number__mutmut_69",
+      "function": "_number",
+      "line": 366,
+      "removed": [
+        "    if not (whole + (fraction or \"\")).strip(\"0\"):"
+      ],
+      "added": [
+        "    if not (whole + (fraction or \"\")).strip(\"XX0XX\"):"
+      ],
+      "why": "strip, lstrip and rstrip take a set of characters, and the text is digits only: an X in the set strips nothing more"
+    }
+  ],
+  "content": {
+    "messages/messages.py": "5328c032b5f0856b813f8d80ee98c178f442351f"
+  }
+}

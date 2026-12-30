@@ -1,0 +1,36 @@
+{
+  "name": "baseline-messages",
+  "made": {
+    "run": "local",
+    "commit": "cccc46aea7f2a59b722c70d1eecca66976892363",
+    "mutmut": "3.8.1",
+    "how": "mutmut run --max-children 4, in a tree of the commit's messages/ alone (git archive), its folder named messages so that messages.py is mutmut's source; pyproject.toml there: [tool.mutmut] source_paths and only_mutate [\"messages.py\"], pytest_add_cli_args_test_selection [\"test_messages.py\"], pytest_add_cli_args [\"-p\", \"no:cacheprovider\"], process_isolation \"forkserver\", also_copy [\"cases.json\", \"messages.js\", \"test_cases.js\"]"
+  },
+  "area": "messages",
+  "dropped": [],
+  "crashed": [],
+  "first": {
+    "killed": 784,
+    "timeout": 9,
+    "survived": 78,
+    "no tests": 0,
+    "crashed": 0,
+    "not run": 0,
+    "files": {
+      "messages/messages.py": {
+        "killed": 784,
+        "timeout": 9,
+        "survived": 78,
+        "no tests": 0,
+        "crashed": 0,
+        "not run": 0
+      }
+    }
+  },
+  "modules": [
+    "messages/messages.py"
+  ],
+  "first_content": {
+    "messages/messages.py": "5328c032b5f0856b813f8d80ee98c178f442351f"
+  }
+}
