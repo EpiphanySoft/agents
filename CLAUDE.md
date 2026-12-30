@@ -329,6 +329,30 @@ issues and messages to me ("color", "behavior", "center", "labeled", "initialize
 exception is "cancelled" and "cancelling", which are common in US use too. Other software's names
 stay as they are spelled (an API's `ERROR_CANCELLED`, a product's own name).
 
+# Messages an app shows
+
+What a program shows its user when a value is wrong or an action fails (an error, a refusal, a
+toast) follows these rules:
+
+- **A value the screen can highlight** (a field with a red border, under its label): the message
+    speaks of the value and says what a correct one looks like, since the label is already beside
+    it: "Value must be less than 10", "Value must be greater than 2", "Address must start with
+    https://, ssh:// or user@", "Address must be a git repository root URL (ending in .git)".
+- **A message detached from its value** (an info bar, a toast, a row's problem): the same, with the
+    label that ties it to the value: "Trust address must be a git repository root URL (ending in
+    .git)".
+- **Every error is found and shown**, each on its own line, never only the first, so fixing one
+    never reveals the next. Where one fault hides others (a form that can't be read), the faults that
+    don't depend on it are still shown.
+- **A required value that is missing** is that item's only error, "Value is required": there is no
+    value to check further.
+- **A message about no single value** (an action that failed) is "<thing> <state>: <cause>
+    (<action>)": "Update not installed: downloaded setup missing (update again)".
+- **What works, not what doesn't**: a limit's message names the limit ("must be less than 254
+    characters"), never what the value is over.
+- **The app never names itself as the speaker**: its reader is in it. Its name stays where it names
+    the product: a button or a title that acts on it, its own row, its log.
+
 # Message timestamps
 
 A hook in `$CLAUDE_CONFIG_DIR/settings.json` adds `Now (Chicago): Oct 29, 8:10 AM` after every prompt
