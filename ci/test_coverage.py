@@ -436,7 +436,7 @@ def test_a_python_file_coverage_has_no_figures_for_is_named(tmp_path, monkeypatc
 STUB_GH = textwrap.dedent("""\
     #!/usr/bin/env python3
     # A stand-in for gh that answers from store.json: the pull requests' heads, the runs of
-    # tests.yml (newest first), and each run's coverage artifact.
+    # the workflow (newest first), and each run's artifacts by name, each a folder's files.
     import json, os, sys
     root = os.environ["STUB_ROOT"]
     store = json.load(open(os.path.join(root, "store.json")))
@@ -467,20 +467,23 @@ STUB_GH = textwrap.dedent("""\
         print(json.dumps([{"databaseId": r["databaseId"], "headSha": r["headSha"]}
                           for r in runs][:int(option("--limit"))]))
     elif args[:2] == ["run", "download"]:
-        made = store["artifacts"].get(args[2])
-        if made is None:
+        kept = store["artifacts"].get(args[2])
+        if not kept:
+            refuse("no valid artifacts found to download")
+        if option("--name") not in kept:
             refuse("no artifact matches any of the names or patterns provided")
-        for name, content in made.items():
+        for name, content in kept[option("--name")].items():
             with open(os.path.join(option("--dir"), name), "w") as f:
-                json.dump(content, f)
+                f.write(content if isinstance(content, str) else json.dumps(content))
     else:
         sys.stderr.write("stub gh: unexpected call\\n")
         sys.exit(3)
     """)
 
 
-def area(lines, reached, branches, taken, files=1):
-    return {"files": files, "lines": lines, "reached": reached, "branches": branches, "taken": taken}
+def area(lines, reached, branches, taken, files=1, group=None):
+    counts = {"files": files, "lines": lines, "reached": reached, "branches": branches, "taken": taken}
+    return {**counts, "group": group} if group else counts
 
 
 BEFORE = {"messages": area(200, 150, 40, 20), "skills/gone": area(10, 5, 0, 0),
@@ -522,7 +525,8 @@ class Hub:
         self.store = {"prs": {"7": B},
                       "runs": [run(300, C, conclusion="failure"), run(200, B, "topic", "pull_request"),
                                run(100, A), run(90, A)],
-                      "artifacts": {"100": {"totals.json": BEFORE}, "200": {"totals.json": AFTER}}}  # fmt: skip
+                      "artifacts": {"100": {"coverage": {"totals.json": BEFORE}},
+                                    "200": {"coverage": {"totals.json": AFTER}}}}  # fmt: skip
 
     def impact(self, *argv, capsys=None, commit="d" * 40, **store):
         """The impact script's exit status and output, with `store` changed first; `commit` is
@@ -622,10 +626,12 @@ def test_a_refusal_from_gh_is_an_error_never_read_as_no_run_yet(hub, tmp_path):
 def test_a_head_with_no_passing_run_or_a_run_with_no_totals_is_said(hub):
     with pytest.raises(SystemExit, match="no tests.yml run that passed on #7's head, cccccccc"):
         hub.impact("--pr", "7", prs={"7": C})
-    with pytest.raises(SystemExit, match="run 200's coverage artifact can't be had: .*no artifact matches"):
+    with pytest.raises(SystemExit, match="run 200's coverage artifact can't be had: .*no valid artifacts found"):
         hub.impact("--pr", "7", prs={"7": B}, artifacts={})
+    with pytest.raises(SystemExit, match="run 200's coverage artifact can't be had: .*no artifact matches"):
+        hub.impact("--pr", "7", artifacts={"200": {"pages": {"index.html": ""}}})
     with pytest.raises(SystemExit, match="run 200's coverage artifact has no totals.json"):
-        hub.impact("--pr", "7", artifacts={"200": {"summary.json": {}}})
+        hub.impact("--pr", "7", artifacts={"200": {"coverage": {"summary.json": {}}}})
 
 
 @pytest.mark.parametrize("argv", [[], ["100"], ["100", "200", "300"], ["--pr", "7", "--local"],
@@ -658,3 +664,108 @@ def test_the_workflow_keeps_what_the_report_writes_under_the_name_the_impact_rea
     assert f"name: {coverage_impact.ARTIFACT}\n" in workflow
     assert (coverage_report.OUT / coverage_impact.TOTALS).as_posix() in workflow
     assert coverage_impact.LOCAL == ROOT / coverage_report.OUT / coverage_impact.TOTALS
+
+
+# ---- any project's: its repository, workflow and artifact, its groups, and the areas always shown ----
+#
+# Why: the script's first user past this repository measures three parts (a server, a browser side, a
+# kit), each of several areas, in a workflow and an artifact of its own names; and a pull request's
+# table that leaves out the area it set out to change, because the area didn't move, leaves its
+# reader to guess whether "no row" means unchanged or forgotten.
+
+GROUPED_BEFORE = {"server/api": area(100, 80, 20, 10, group="server"), "server/db": area(100, 50, 0, 0, group="server"),
+                  "browser/ui": area(200, 100, 40, 20, group="browser"), "browser/old": area(10, 5, 0, 0, group="browser"),
+                  "kit": area(50, 50, 10, 10)}  # fmt: skip
+GROUPED_AFTER = {"server/api": area(100, 90, 20, 10, group="server"), "server/db": area(100, 50, 0, 0, group="server"),
+                 "browser/ui": area(200, 100, 40, 20, group="browser"), "kit": area(50, 50, 10, 10)}  # fmt: skip
+SERVER_API = "| server/api | 80.0% / 50.0% | 🟢 90.0% / 🔴 50.0% | +10.0 / +0.0 |\n"
+SERVER = "| **server** | 65.0% / 50.0% | 🟡 70.0% / 🔴 50.0% | +5.0 / +0.0 |\n"  # 130 of 200 lines, then 140
+BROWSER = (
+    "| browser/old | 50.0% / — | — / — | — / — |\n"
+    + "| **browser** | 50.0% / 50.0% | 🔴 50.0% / 🔴 50.0% | +0.0 / +0.0 |\n"  # 105 of 210 lines, then 100 of 200
+)
+ALL = "| **all** | 62.0% / 57.1% | 🟡 64.4% / 🔴 57.1% | +2.5 / +0.0 |\n"  # 285 of 460 lines, then 290 of 450
+GROUPED = HEAD + SERVER_API + SERVER + BROWSER + ALL + LEGEND
+
+
+def impact_table(before, after, *shown):
+    return coverage_impact.table(coverage_impact.areas(before), coverage_impact.areas(after), shown)
+
+
+def test_each_group_has_a_subtotal_from_its_areas_counts_under_them_and_the_one_total_is_last():
+    # server/db, browser/ui and kit didn't move and have no row; each group's subtotal is there all the same
+    assert impact_table(GROUPED_BEFORE, GROUPED_AFTER) == GROUPED
+    found = coverage_impact.areas(GROUPED_AFTER)
+    assert found["server/api"].group == "server" and found["kit"].group is None and found["all"].group is None
+    assert coverage_impact.subtotals(found) == {"server": coverage_impact.Area(140, 200, 10, 20),
+                                                "browser": coverage_impact.Area(100, 200, 20, 40)}  # fmt: skip
+    assert coverage_impact.subtotals(coverage_impact.areas(AFTER)) == {}, "no groups: only the total, as before"
+
+
+def test_an_area_the_pull_request_set_out_to_change_is_shown_moved_or_not():
+    made = impact_table(GROUPED_BEFORE, GROUPED_AFTER, "server/db", "kit")
+    assert made == (
+        HEAD + SERVER_API
+        + "| server/db | 50.0% / — | 🔴 50.0% / — | +0.0 / — |\n" + SERVER + BROWSER  # in its group
+        + "| kit | 100.0% / 100.0% | ⭐ 100.0% / ⭐ 100.0% | +0.0 / +0.0 |\n" + ALL + LEGEND  # with no group: after them
+    )  # fmt: skip
+    assert impact_table(GROUPED_BEFORE, GROUPED_AFTER, "server/api") == GROUPED, "one that moved has its one row"
+    # with nothing to set it against, too
+    assert "| kit | — / — | ⭐ 100.0% / ⭐ 100.0% | — / — |\n" in coverage_impact.table({}, coverage_impact.areas(GROUPED_AFTER), ["kit"])
+    for unknown in ("server/nope", "server", "all"):  # an area's name: a group and the total are there anyway
+        with pytest.raises(SystemExit, match=f"no area '{unknown}' in either measure \\(the areas: server/api, .*browser/old\\)"):
+            impact_table(GROUPED_BEFORE, GROUPED_AFTER, unknown)
+
+
+def test_a_group_that_is_gone_and_an_area_that_changed_groups_are_each_counted_where_they_were_measured():
+    before = {"a": area(10, 5, 0, 0, group="old"), "b": area(10, 5, 0, 0, group="old")}
+    after = {"a": area(10, 5, 0, 0, group="new")}
+    assert impact_table(before, after) == (
+        HEAD + "| **new** | — / — | 🔴 50.0% / — | — / — |\n"
+        + "| b | 50.0% / — | — / — | — / — |\n" + "| **old** | 50.0% / — | — / — | — / — |\n"
+        + "| **all** | 50.0% / — | 🔴 50.0% / — | +0.0 / — |\n" + LEGEND
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("totals, said", [
+    ({"x": area(1, 1, 0, 0) | {"group": 5}}, "isn't a totals.json"),
+    ({"x": area(1, 1, 0, 0) | {"group": ""}}, "isn't a totals.json"),
+    ({"server": area(1, 1, 0, 0), "x": area(1, 1, 0, 0, group="server")}, "names two rows 'server'"),
+    ({"x": area(1, 1, 0, 0, group="all")}, "names two rows 'all'"),
+    ({"all": area(1, 1, 0, 0)}, "names two rows 'all'"),
+], ids=["a group that is no name", "an empty group", "a group named as an area", "a group named all", "an area named all"])  # fmt: skip
+def test_a_rows_name_is_its_own(totals, said):
+    with pytest.raises(SystemExit, match=f"coverage_impact: here {said}"):
+        coverage_impact.areas(totals, "here")
+
+
+def test_another_projects_repository_workflow_and_artifact_are_the_ones_asked(hub, capsys, tmp_path):
+    kept = {"100": {"measure": {"totals.json": GROUPED_BEFORE}, "coverage": {"totals.json": BEFORE}},
+            "200": {"measure": {"totals.json": GROUPED_AFTER}, "coverage": {"totals.json": AFTER}}}  # fmt: skip
+    theirs = ("--repo", "o/r", "--workflow", "ci.yml", "--artifact", "measure")
+    code, out = hub.impact("--pr", "7", *theirs, capsys=capsys, artifacts=kept)
+    assert code == 0
+    assert out == "Before: master at aaaaaaaa (run 100). After: this branch at bbbbbbbb (run 200).\n\n" + GROUPED
+    calls = hub.calls()
+    assert all(c[c.index("--repo") + 1] == "o/r" for c in calls)
+    assert [c[c.index("--workflow") + 1] for c in calls if c[:2] == ["run", "list"]] == ["ci.yml", "ci.yml"]
+    assert [c[c.index("--name") + 1] for c in calls if c[:2] == ["run", "download"]] == ["measure", "measure"]
+    # the areas asked for, through the command; and by default this repository's names
+    code, out = hub.impact("--pr", "7", *theirs, "--area", "kit", "--area", "server/db", capsys=capsys)
+    assert "| server/db | 50.0% / — | 🔴 50.0% / — | +0.0 / — |\n" in out and "| kit | 100.0% / 100.0% |" in out
+    code, out = hub.impact("--pr", "7", "--area", "skills/review", capsys=capsys)
+    assert out.endswith(MOVED.replace("| skills/gone", "| skills/review | 90.0% / 90.0% | 🟢 90.4% / 🟢 90.0% | +0.4 / +0.0 |\n| skills/gone"))
+    assert [c[c.index("--workflow") + 1] for c in hub.calls() if c[:2] == ["run", "list"]] == ["tests.yml", "tests.yml"]
+    assert [c[c.index("--name") + 1] for c in hub.calls() if c[:2] == ["run", "download"]] == ["coverage", "coverage"]
+    with pytest.raises(SystemExit, match="no area 'nope' in either measure"):
+        hub.impact("--pr", "7", "--area", "nope")
+    # what it says of a run it has none of names their workflow and their artifact
+    with pytest.raises(SystemExit, match="no ci.yml run that passed on #7's head, cccccccc"):
+        hub.impact("--pr", "7", *theirs, prs={"7": C})
+    with pytest.raises(SystemExit, match="run 200's measure artifact can't be had: .*no artifact matches"):
+        hub.impact("--pr", "7", *theirs, prs={"7": B}, artifacts={"200": {"coverage": {"totals.json": AFTER}}})
+    made = tmp_path / "totals.json"
+    made.write_text(json.dumps(GROUPED_AFTER))
+    code, out = hub.impact("--local", str(made), *theirs, capsys=capsys, workflow=False)
+    assert out.startswith("Before: none yet (master has no ci.yml run that passed). After: this branch at dddddddd (measured locally).\n\n")
+    assert "| **server** | — / — | 🟡 70.0% / 🔴 50.0% | — / — |\n" in out

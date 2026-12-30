@@ -4,21 +4,37 @@ from the `totals.json` ci/coverage_report.py writes, as the table a pull request
 ends with (under "Test coverage impact").
 
     coverage_impact.py --pr N              master's last passing run against the PR's
-    coverage_impact.py BASE_RUN HEAD_RUN   two runs of tests.yml, by id
+    coverage_impact.py BASE_RUN HEAD_RUN   two runs of the workflow, by id
     coverage_impact.py --local [TOTALS]    master's last passing run against a local measure
 
-Before is master's last run of tests.yml that passed, After the pull request's on its head commit,
-each read from the `totals.json` in the run's `coverage` artifact (`gh run download`). `--local`
-takes After from a `totals.json` made here instead (`ci/coverage_report.py run`, then `report`:
-`temp/coverage/totals.json`, the default), for a pull request CI doesn't run on.
+Before is master's last run of the workflow that passed, After the pull request's on its head
+commit, each read from the `totals.json` in the run's coverage artifact (`gh run download`).
+`--local` takes After from a `totals.json` made here instead (`ci/coverage_report.py run`, then
+`report`: `temp/coverage/totals.json`, the default), for a pull request CI doesn't run on.
 
 When master has no run that passed yet, the section says so ("Before: none yet") and shows the
 After figures alone.
 
-A row is an area that moved by MOVE points or more, in lines or in branches, or that is new or
-gone; the total, `all`, is always there. Each After figure carries its band's mark (BANDS), and a
-Legend line under the table says what they mean. The figures are worked out from the counts,
-unrounded. Standard library only; it calls `gh`."""
+Any project's: `--repo OWNER/NAME`, `--workflow FILE` and `--artifact NAME` say whose runs are
+read, which workflow's, and what the artifact that holds `totals.json` is called there. Without
+them they are this repository's, `tests.yml` and `coverage`. The project's own job writes
+`totals.json`: for each area its `lines`, `reached`, `branches` and `taken` counts, as
+coverage_report.py does.
+
+The table shows the areas the pull request set out to change, moved or not, and what else moved:
+- `--area NAME`, once for each, names an area the pull request set out to change. Its row is
+  always there, so "unchanged" is said of it and not left to be guessed.
+- Any other area has a row when it moved by MOVE points or more, in lines or in branches, or is
+  new or gone.
+- The total, `all`, is always there, last.
+- Groups: an area whose entry in `totals.json` names its `"group"` (a project's server, browser,
+  kit) is listed with its group, and each group has a subtotal row under its areas, always there,
+  worked out from the counts of all the group's areas. Areas with no group follow, then the one
+  total. With no groups there is only the total.
+
+Each After figure carries its band's mark (BANDS), and a Legend line under the table says what
+they mean. The figures are worked out from the counts, unrounded. Standard library only; it calls
+`gh`."""
 
 from __future__ import annotations
 
@@ -48,12 +64,13 @@ NO_WORKFLOW = re.compile(r"workflow \S+ not found|could not find any workflows",
 
 @dataclass(frozen=True)
 class Area:
-    """An area's reach: lines and branches reached, of how many."""
+    """An area's reach: lines and branches reached, of how many; and its group, if it names one."""
 
     lines: int
     of_lines: int
     branches: int
     of_branches: int
+    group: str | None = None
 
     @property
     def line_pct(self) -> float | None:
@@ -64,16 +81,39 @@ class Area:
         return 100 * self.branches / self.of_branches if self.of_branches else None
 
 
+def _sum(found: list[Area]) -> Area:
+    return Area(*(sum(getattr(a, k) for a in found) for k in ("lines", "of_lines", "branches", "of_branches")))
+
+
+def _group(entry: dict) -> str | None:
+    group = entry.get("group")
+    if group is not None and (not isinstance(group, str) or not group):
+        raise ValueError(group)
+    return group
+
+
 def areas(totals: dict, where: str = TOTALS) -> dict[str, Area]:
     """Each area of a `totals.json`'s content, in its order, then `all`, their total."""
     try:
-        out = {name: Area(int(t["reached"]), int(t["lines"]), int(t["taken"]), int(t["branches"]))
+        out = {name: Area(int(t["reached"]), int(t["lines"]), int(t["taken"]), int(t["branches"]), _group(t))
                for name, t in totals.items()}  # fmt: skip
     except (AttributeError, KeyError, TypeError, ValueError):
         raise SystemExit(f"coverage_impact: {where} isn't a {TOTALS} of coverage_report.py") from None
-    out[TOTAL] = Area(*(sum(getattr(a, k) for a in out.values())
-                        for k in ("lines", "of_lines", "branches", "of_branches")))  # fmt: skip
+    # a row's name is its own: an area, a group and the total can't share one
+    taken = [name for name in [TOTAL, *subtotals(out)] if name in out] + [g for g in subtotals(out) if g == TOTAL]
+    if taken:
+        raise SystemExit(f"coverage_impact: {where} names two rows {taken[0]!r} (an area, a group or the total)")
+    out[TOTAL] = _sum(list(out.values()))
     return out
+
+
+def subtotals(found: dict[str, Area]) -> dict[str, Area]:
+    """Each group's total, from the counts of its areas, in the order the groups come."""
+    by: dict[str, list[Area]] = {}
+    for area in found.values():
+        if area.group:
+            by.setdefault(area.group, []).append(area)
+    return {group: _sum(of) for group, of in by.items()}
 
 
 def mark(pct: float) -> str:
@@ -95,25 +135,37 @@ def _moved(a: float | None, b: float | None) -> bool:
     return (a is None) != (b is None) or (a is not None and b is not None and abs(b - a) >= MOVE)
 
 
-def table(before: dict[str, Area], after: dict[str, Area]) -> str:
-    """The impact table: an area that moved by MOVE points or more, a new or gone area, and the
-    total always, total last; then the Legend line."""
+def _row(label: str, a: Area | None, b: Area | None) -> str:
+    al, ab = (a.line_pct, a.branch_pct) if a else (None, None)
+    bl, bb = (b.line_pct, b.branch_pct) if b else (None, None)
+    return f"| {label} | {_pct(al)} / {_pct(ab)} | {_pct(bl, True)} / {_pct(bb, True)} | {_gain(al, bl)} / {_gain(ab, bb)} |"
+
+
+def table(before: dict[str, Area], after: dict[str, Area], shown: tuple[str, ...] | list[str] = ()) -> str:
+    """The impact table: the areas in `shown` (what the pull request set out to change), an area
+    that moved by MOVE points or more, and a new or gone area; a group's areas together, with its
+    subtotal under them; the total always, last; then the Legend line."""
     names = [n for n in after if n != TOTAL] + [n for n in before if n not in after]
+    unknown = [n for n in shown if n not in names]
+    if unknown:
+        raise SystemExit(f"coverage_impact: no area {unknown[0]!r} in either measure (the areas: {', '.join(names)})")
+    group_of = {n: (after[n] if n in after else before[n]).group for n in names}
+    was, now = subtotals(before), subtotals(after)
+
+    def listed(n: str) -> bool:
+        a, b = before.get(n), after.get(n)
+        return (n in shown or _moved(a.line_pct if a else None, b.line_pct if b else None)
+                or _moved(a.branch_pct if a else None, b.branch_pct if b else None))  # fmt: skip
+
     rows = [
         "| Area | Before (lines / branches) | After (lines / branches) | Gain (lines / branches) |",
         "|---|---|---|---|",
     ]
-    for name in names + [TOTAL]:
-        a, b = before.get(name), after.get(name)
-        al, ab = (a.line_pct, a.branch_pct) if a else (None, None)
-        bl, bb = (b.line_pct, b.branch_pct) if b else (None, None)
-        if name != TOTAL and not (_moved(al, bl) or _moved(ab, bb)):
-            continue
-        label = f"**{name}**" if name == TOTAL else name
-        rows.append(
-            f"| {label} | {_pct(al)} / {_pct(ab)} | {_pct(bl, True)} / {_pct(bb, True)} "
-            f"| {_gain(al, bl)} / {_gain(ab, bb)} |"
-        )
+    for group in dict.fromkeys([*now, *was]):
+        rows += [_row(n, before.get(n), after.get(n)) for n in names if group_of[n] == group and listed(n)]
+        rows.append(_row(f"**{group}**", was.get(group), now.get(group)))
+    rows += [_row(n, before.get(n), after.get(n)) for n in names if group_of[n] is None and listed(n)]
+    rows.append(_row(f"**{TOTAL}**", before.get(TOTAL), after.get(TOTAL)))
     return "\n".join(rows) + "\n\n" + LEGEND + "\n"
 
 
@@ -142,8 +194,17 @@ def head_commit() -> str | None:
     return done.stdout.strip() or None if done.returncode == 0 else None
 
 
-def _passed(gh: Gh, repo: str, filters: list[str]) -> dict[str, str] | None:
-    """The newest run of tests.yml under `filters` that passed, None when there is none."""
+@dataclass(frozen=True)
+class Project:
+    """Whose runs are read: the repository, its workflow, and the artifact that holds totals.json."""
+
+    repo: str = REPO
+    workflow: str = WORKFLOW
+    artifact: str = ARTIFACT
+
+
+def _passed(gh: Gh, of: Project, filters: list[str]) -> dict[str, str] | None:
+    """The newest run of the workflow under `filters` that passed, None when there is none."""
     try:
         found = json.loads(
             gh(
@@ -151,9 +212,9 @@ def _passed(gh: Gh, repo: str, filters: list[str]) -> dict[str, str] | None:
                     "run",
                     "list",
                     "--repo",
-                    repo,
+                    of.repo,
                     "--workflow",
-                    WORKFLOW,
+                    of.workflow,
                     "--status",
                     "success",
                     "--limit",
@@ -171,30 +232,30 @@ def _passed(gh: Gh, repo: str, filters: list[str]) -> dict[str, str] | None:
     return {"id": str(found[0]["databaseId"]), "sha": found[0]["headSha"]} if found else None
 
 
-def master_run(gh: Gh, repo: str) -> dict[str, str] | None:
+def master_run(gh: Gh, of: Project) -> dict[str, str] | None:
     """Master's last run that passed, None when it has none yet."""
-    return _passed(gh, repo, ["--branch", "master", "--event", "push"])
+    return _passed(gh, of, ["--branch", "master", "--event", "push"])
 
 
-def pr_run(gh: Gh, repo: str, pr: int) -> dict[str, str]:
+def pr_run(gh: Gh, of: Project, pr: int) -> dict[str, str]:
     """The run that passed on the pull request's head commit."""
-    sha = json.loads(gh(["pr", "view", str(pr), "--repo", repo, "--json", "headRefOid"]))["headRefOid"]
-    run = _passed(gh, repo, ["--commit", sha])
+    sha = json.loads(gh(["pr", "view", str(pr), "--repo", of.repo, "--json", "headRefOid"]))["headRefOid"]
+    run = _passed(gh, of, ["--commit", sha])
     if run is None:
-        raise SystemExit(f"coverage_impact: no {WORKFLOW} run that passed on #{pr}'s head, {sha[:8]}")
+        raise SystemExit(f"coverage_impact: no {of.workflow} run that passed on #{pr}'s head, {sha[:8]}")
     return run
 
 
-def run_areas(gh: Gh, repo: str, run: str) -> dict[str, Area]:
+def run_areas(gh: Gh, of: Project, run: str) -> dict[str, Area]:
     """The areas the run measured, from the totals.json in its coverage artifact."""
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            gh(["run", "download", run, "--repo", repo, "--name", ARTIFACT, "--dir", tmp])
+            gh(["run", "download", run, "--repo", of.repo, "--name", of.artifact, "--dir", tmp])
         except GhFailed as e:
-            raise SystemExit(f"coverage_impact: run {run}'s {ARTIFACT} artifact can't be had: {e}") from None
+            raise SystemExit(f"coverage_impact: run {run}'s {of.artifact} artifact can't be had: {e}") from None
         made = Path(tmp) / TOTALS
         if not made.exists():
-            raise SystemExit(f"coverage_impact: run {run}'s {ARTIFACT} artifact has no {TOTALS}")
+            raise SystemExit(f"coverage_impact: run {run}'s {of.artifact} artifact has no {TOTALS}")
         return areas(json.loads(made.read_text()), f"run {run}'s {TOTALS}")
 
 
@@ -213,11 +274,13 @@ def _of_local(sha: str | None) -> str:
     return f"at {sha[:8]} (measured locally)" if sha else "as measured locally"
 
 
-def report(before: tuple[str, dict[str, Area]] | None, after: tuple[str, dict[str, Area]]) -> str:
+def report(before: tuple[str, dict[str, Area]] | None, after: tuple[str, dict[str, Area]],
+           shown: tuple[str, ...] | list[str] = (), workflow: str = WORKFLOW) -> str:  # fmt: skip
     """The section a pull request's description ends with: where the figures come from (each a
-    (words, areas) pair; `before` None when master has no run yet), the table, the legend."""
-    was = f"master {before[0]}" if before else f"none yet (master has no {WORKFLOW} run that passed)"
-    return f"Before: {was}. After: this branch {after[0]}.\n\n" + table(before[1] if before else {}, after[1])
+    (words, areas) pair; `before` None when master has no run yet), the table with the areas
+    `shown` always in it, the legend."""
+    was = f"master {before[0]}" if before else f"none yet (master has no {workflow} run that passed)"
+    return f"Before: {was}. After: this branch {after[0]}.\n\n" + table(before[1] if before else {}, after[1], shown)
 
 
 def main(argv: list[str] | None = None, gh: Gh = gh, head_commit: Callable[[], str | None] = head_commit) -> int:
@@ -227,12 +290,17 @@ def main(argv: list[str] | None = None, gh: Gh = gh, head_commit: Callable[[], s
     p.add_argument("--local", nargs="?", const=LOCAL, type=Path, metavar="TOTALS",
                    help=f"master's last passing run against a {TOTALS} made here (default: {LOCAL})")  # fmt: skip
     p.add_argument("--repo", default=REPO, help=f"the repository (default: {REPO})")
+    p.add_argument("--workflow", default=WORKFLOW, help=f"the workflow whose runs are read (default: {WORKFLOW})")
+    p.add_argument("--artifact", default=ARTIFACT, help=f"the artifact that holds {TOTALS} (default: {ARTIFACT})")
+    p.add_argument("--area", action="append", default=[], metavar="NAME",
+                   help="an area the pull request set out to change: always in the table (once for each)")  # fmt: skip
     a = p.parse_args(argv)
     if (a.pr is not None) + (a.local is not None) + (len(a.runs) == 2) != 1 or len(a.runs) not in (0, 2):
         p.error("give --pr N, or --local, or the base run and the head run")
+    of = Project(a.repo, a.workflow, a.artifact)
 
     def of_run(run: dict[str, str]) -> tuple[str, dict[str, Area]]:
-        return _of_run(run), run_areas(gh, a.repo, run["id"])
+        return _of_run(run), run_areas(gh, of, run["id"])
 
     try:
         if a.runs:
@@ -242,12 +310,12 @@ def main(argv: list[str] | None = None, gh: Gh = gh, head_commit: Callable[[], s
             if a.local is not None:
                 after = _of_local(head_commit()), local_areas(a.local)
             else:
-                after = of_run(pr_run(gh, a.repo, a.pr))
-            base = master_run(gh, a.repo)
+                after = of_run(pr_run(gh, of, a.pr))
+            base = master_run(gh, of)
             before = of_run(base) if base else None
     except GhFailed as e:
         raise SystemExit(f"coverage_impact: {e}") from None
-    sys.stdout.write(report(before, after))
+    sys.stdout.write(report(before, after, a.area, a.workflow))
     return 0
 
 
