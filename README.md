@@ -12,6 +12,6 @@ Personal Claude configuration (`CLAUDE.md`, shared hooks, and the scripts), and 
 
 And beside them:
 
-- `messages/`: a message's words made from its code, in a subset of ICU MessageFormat, as one text or in parts (each value its own piece, each tag holding its pieces) for a screen that draws them its own way; text, never markup: `messages.py` and `messages.js`, both held to `cases.json`.
+- `messages/`: a message's words made from its code, in a subset of ICU MessageFormat, as one text or in parts (each value its own piece, each tag holding its pieces) for a screen that draws them its own way; text, never markup. Numbers are grouped and rounded on their decimal digits, the same by both, and a project's own types are written by its functions: `messages.py` and `messages.js`, both held to `cases.json`.
 - `.github/workflows/tests.yml`: every test here, on each pull request and push to master, with what the tests reach measured.
 - `ci/`: that measure. `coverage_report.py` runs the tests measured (the Python by coverage.py, the JavaScript by node's own V8 coverage) and totals the lines and branches reached by area: each skill, `messages`, `ci`. `coverage_impact.py` makes, from two of those totals, the "Test coverage impact" table a pull request's description here ends with.

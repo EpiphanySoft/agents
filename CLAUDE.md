@@ -364,13 +364,23 @@ an action that fails or is refused (an error, a refusal, a toast); the last cove
     without a test changing.
 - **One table of codes to templates** holds every message's words; a call site names a code and its
     values and never builds words. The templates are a subset of ICU MessageFormat (`{name}`,
-    `{n, plural, one {…} other {…}}`, `{x, select, … other {…}}`) with FormatJS's tags
-    (`<name>…</name>`), made into words by the adjacent `messages/messages.py` and
+    `{n, number}`, `{n, plural, one {…} other {…}}`, `{x, select, … other {…}}`) with FormatJS's
+    tags (`<name>…</name>`), made into words by the adjacent `messages/messages.py` and
     `messages/messages.js`, both held to `messages/cases.json`. A project copies the one it needs
     into its own source, since an app's build doesn't ship this submodule, and keeps a test that
     its copy matches the one at its pin.
+- **A number is written by its type**, the same digits by both formatters. A plain `{n}` is the
+    number's digits and no more, so a year or an id gets no comma. `{n, number}` groups them
+    (`1,234.5`) and never rounds. Places come from ICU's number skeletons: `{n, number, ::.00}` is
+    exactly two and `{n, number, ::.##}` at most two, rounded on the decimal digits the reader
+    sees, never on a float's binary value, half-even unless the skeleton says
+    `rounding-mode-half-up`. An integer past 2^53 is given as a string of digits, since JavaScript
+    can't hold it. A project's own types (`{d, date}`, `{a, money}`) are written by functions it
+    gives the table, and a type with no function is an error when the table loads; money computed
+    by the app's own rules is such a type.
 - **What a screen draws its own way comes in parts** (`format_parts`, beside `format`'s one text).
-    A value is its own piece: an amount masked or colored by its sign, a name as a link. A tag
+    A value is its own piece, a typed one carrying its type: an amount masked or colored by its
+    sign, a name as a link. A tag
     marks the words a component shows, as in
     `Sync failed: credentials expired (<fix>Change Credentials</fix>)`: FormatJS's rich-text
     syntax, which is its extension, not ICU's own. A tag is a name with no attributes, and the
