@@ -40,13 +40,17 @@ rebase (`CLAUDE.md`, *PR terms*).
     A plan's own order (the lanes as written) means nothing to someone reading the PR list, so a
     plan names its lanes by their work, never by number. If Y changes (a coverage PR at the top),
     the open PRs are retitled.
+- **A PR in another repository isn't counted** in X or Y. A submodule's PR (the shared rules', a
+    tool's) merges on its own, in its own repository; the stacked PR that bumps the submodule's
+    pin to it is the one counted, and its merge line may name the other PR it waits on.
 - **Its body says what it stacks on** (`Stacked on #41`) and links a compare view of its own
     changes, the tip below it to its head
     (`https://github.com/<fork>/<repo>/compare/<below-branch>...<branch>`): until the PRs below it
     land, its own page shows their changes too.
 - **Its merge line** (`CLAUDE.md`, *PR updates*) waits on the merges below it, in order:
     `app#42: Merge waits on app#41's merge, then main merged in. ETA …`. The bottom PR alone is
-    `Merge is yours.`
+    `Merge is yours.`, unless it bumps a submodule's pin to a PR not yet merged there, which its
+    line may name: `app#41: Merge waits on lib#7's merge. ETA …`.
 - **Its CI tests what will land**: its tree is the stack up to it, merged with main.
 - **Its coverage gaps go to the top.** Changed lines a stacked PR's CI finds unreached don't
     hold the stack for a coverage round of their own: they're listed, and a coverage PR at the
