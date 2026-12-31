@@ -69,6 +69,12 @@ Every status message about the stack's PRs says how many wait, on its own line j
 merge lines: `12 decisions pending review`. A merge line never waits on them: a PR that is built
 and green is `Merge is yours.`
 
+The same messages say how much of the stack the merge lines don't show, on the line after the
+decisions: `7 PRs to go (5 in progress, 2 in the queue)`. It counts this repository's PRs not yet
+open: *in progress*, a lane building its branch (or a branch prepared and waiting, such as a release's);
+*in the queue*, one planned and not started; the first number is their sum. An open PR isn't counted,
+since its merge line follows, and neither is another repository's.
+
 - **Left out of the list:** questions about the PR process's own mechanics (which PR a change goes
     into), and decisions with no bearing on what lands (a change made and reverted within the
     stack).
