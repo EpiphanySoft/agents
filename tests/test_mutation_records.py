@@ -1,15 +1,20 @@
 """The mutation records in mutation/ (skills/mutation, "The records") are whole: a record names its
 file and lists no dropped test, a settled one accounts for every survivor its run left and names
-its pull request, and an area's survivors are its first run's, one a line.
+its pull request, and an area's survivors are its first run's, one a line. And mutation.toml, this
+repository's config for the skill's mutate.py, is valid and names what the records do.
 
 Run with `python3 tests/test_mutation_records.py` from the repository's root (standard library only).
 """
 
 import json
 import pathlib
+import sys
 import unittest
 
-RECORDS = pathlib.Path(__file__).resolve().parent.parent / "mutation"
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+RECORDS = ROOT / "mutation"
+sys.path.insert(0, str(ROOT / "skills" / "mutation"))
+import mutate  # noqa: E402
 OUTCOMES = ("killed", "timeout", "survived", "no tests", "crashed", "not run")
 
 
@@ -57,6 +62,53 @@ class MutationRecords(unittest.TestCase):
                 self.assertEqual(len({s["name"] for s in survivors}), len(survivors))
                 for s in survivors:
                     self.assertEqual(sorted(s), ["added", "function", "line", "module", "name", "removed"])
+
+
+class MutationConfig(unittest.TestCase):
+    """mutation.toml: what `python3 skills/mutation/mutate.py <command>` reads here."""
+
+    def setUp(self):
+        mutate.setup(ROOT / "mutation.toml")  # refused, naming the field, if it doesn't match the schema
+
+    def test_the_config_is_valid_and_its_one_module_is_the_one_the_records_name(self):
+        self.assertEqual((mutate.PROJECT, mutate.RECORDS), (ROOT / "messages", RECORDS))
+        self.assertEqual(sorted(mutate.project_modules()), ["messages.py"])
+        self.assertEqual(mutate.area_of("messages.py"), "messages")
+        for path in sorted(RECORDS.glob("*.json")):
+            with self.subTest(record=path.name):
+                record = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(record["modules"], ["messages.py"])
+                self.assertEqual(record["area"], "messages")
+        for path in sorted(RECORDS.glob("survivors/*.json")):
+            self.assertEqual(path.stem, "messages")
+            modules = {s["module"] for s in json.loads(path.read_text(encoding="utf-8"))}
+            self.assertEqual(modules, {"messages.py"})
+
+    def test_a_runs_tree_gets_every_file_of_the_folder_the_code_the_tests_and_what_they_read(self):
+        """A file added to messages/ is the package's, a test's, or named in `also_copy`: one in
+        none of them would be missing where a run's tests look for it."""
+        project = mutate.PROJECT
+        copied = {*mutate.source_paths(project), *mutate.test_paths(project)}
+        tracked = {p.name for p in project.iterdir() if p.name not in ("__pycache__", "mutants", ".venv")}
+        self.assertEqual(copied, tracked)
+        self.assertEqual([mutate.test_name(f) for f in mutate.fast_tests()], ["test_messages.py"])
+
+    def test_the_trees_install_is_pinned_line_by_line(self):
+        [venv, pip] = mutate.INSTALL
+        self.assertEqual(venv[1:], ["-m", "venv", ".venv"])
+        pins = (project_file := mutate.PROJECT / pip[-1]).resolve()
+        self.assertEqual(pins, ROOT / "ci" / "mutation-requirements.txt", project_file)
+        lines = [x for x in pins.read_text(encoding="utf-8").splitlines() if x and not x.startswith("#")]
+        self.assertTrue(any(x.startswith("mutmut==") for x in lines))
+        self.assertTrue(any(x.startswith("pytest==") for x in lines))
+        for line in lines:
+            self.assertRegex(line, r"^[A-Za-z0-9_.-]+==[0-9][0-9A-Za-z.]*$")
+        # the tests' own tools, as the workflow that runs every test here pins them
+        workflow = (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+        for line in lines:
+            name = line.split("==")[0]
+            if f" {name}==" in workflow:
+                self.assertIn(f" {line}", workflow + " ", f"{name} is pinned differently in tests.yml")
 
 
 if __name__ == "__main__":

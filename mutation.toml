@@ -1,0 +1,34 @@
+# This repository's own mutation runs (skills/mutation; each field's meaning is in
+# skills/mutation/mutation-config.schema.json). From the repository's root, under a Python that
+# has pytest:
+#
+#     python3 skills/mutation/mutate.py run messages.py --workers 2
+#     python3 skills/mutation/mutate.py summary
+#     python3 skills/mutation/mutate.py record messages --pr N
+#     python3 skills/mutation/mutate.py stale
+#
+# The one area is `messages`: messages/messages.py, whose tests sit beside it (a flat layout, with
+# no pyproject.toml of its own: a run makes one in its tree). test_messages.py reads cases.json,
+# and runs messages.js's cases with node where node is installed.
+
+command = "python3 skills/mutation/mutate.py"
+project = "messages"
+layout = "flat"
+package = "messages"
+tests = "."
+also_copy = ["cases.json", "messages.js", "test_cases.js"]
+scratch = "temp"
+records = "mutation"
+# The run's tree gets an environment of its own, every package pinned.
+install = [
+    ["python3", "-m", "venv", ".venv"],
+    [".venv/bin/pip", "install", "--quiet", "--disable-pip-version-check", "-r", "../ci/mutation-requirements.txt"],
+]
+# Two workers: a few changes to the parser's loop never end, and each one's worker grows to about
+# 3.6 GB before mutmut's own time limit stops it, a timeout. A worker may use 4.5 GB so that they
+# end that way, never stopped for memory as not run, and two of them fit the run's limit.
+limit_gb = 10
+worker_gb = 4.5
+
+[areas]
+default = "messages"
