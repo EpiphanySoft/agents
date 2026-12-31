@@ -2004,7 +2004,10 @@ def main(argv=None):
                         "branch code-review-<N>; for plan, the next sweep)")
     parser.add_argument("--dry-run", action="store_true", dest="plan_dry",
                         help="plan, split: say what it would make, and make nothing")
-    args = parser.parse_args(argv)
+    # Intermixed, so an option may stand anywhere among the command and its arguments on every
+    # Python: parse_args before 3.12.7 (Ubuntu 24.04 has 3.12.3) ends `args`, empty, at an option
+    # that follows the command, and refuses the arguments after it as unrecognized.
+    args = parser.parse_intermixed_args(argv)
     try:
         if args.all and (args.command != "pr" or args.args[:1] != ["file"]):
             raise Refused("--all is for pr file only")

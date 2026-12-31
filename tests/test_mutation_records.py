@@ -1,6 +1,6 @@
 """The mutation records in mutation/ (skills/mutation, "The records") are whole: a record names its
-file and lists no dropped test, a settled one accounts for every survivor its run left, and an
-area's survivors are its first run's, one a line.
+file and lists no dropped test, a settled one accounts for every survivor its run left and names
+its pull request, and an area's survivors are its first run's, one a line.
 
 Run with `python3 tests/test_mutation_records.py` from the repository's root (standard library only).
 """
@@ -42,6 +42,9 @@ class MutationRecords(unittest.TestCase):
                 for e in record["equivalents"]:
                     self.assertTrue(e["why"].strip() and e["removed"] and e["added"], e["name"])
                 self.assertEqual(sorted(record["content"]), record["modules"])
+                # mutate.py counts a run as settled, and its modules as current, by this number
+                self.assertIs(type(record["pr"]), int, "a settled run names the pull request that settled it")
+                self.assertGreater(record["pr"], 0)
 
     def test_an_areas_survivors_are_its_first_runs_one_a_line(self):
         for path in sorted(RECORDS.glob("survivors/*.json")):
