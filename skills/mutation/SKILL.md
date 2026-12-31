@@ -20,16 +20,27 @@ always settles one way. The examples here use mutmut, a Python tool; its words (
 | Outcome | Meaning | What follows |
 |---|---|---|
 | killed | a test failed: the change is noticed | nothing |
-| timeout | far slower than the unchanged tests, usually a loop the change made endless | counts as caught |
+| timeout | far slower than the unchanged tests, usually a loop the change made endless: the tool's own limit stopped its tests | counts as caught |
 | survived | every test passed with the change | settled (below) |
 | no tests | no test calls the function in the tests' own process, or, where a change runs the tests of its lines, none runs the lines it changes | work for the sweep (below) |
-| not run | the job ended first (out of time, stopped), or the change's tests ran past its cap, or its worker passed its memory limit | run in a later round: a capped change alone, uncapped; a memory-stopped one with fewer workers beside it, each allowed more (left not run once stopped with a worker alone); a baseline has none |
+| not run | the job ended first (out of time, stopped), or the change's tests ran past its cap, or its worker passed its memory limit, or its test run couldn't start | run in a later round: a capped change alone, uncapped; a memory-stopped one with fewer workers beside it, each allowed more (left not run once stopped with a worker alone); an unstarted one once its cause is fixed, its run having failed; a baseline has none |
 | other | ended any other way: **crashed** (the tool's process that runs the changes died while it ran, so it and the changes running beside it have no outcome), a tool error | looked into, each one; a crashed change is named in the records and not run again by its run |
 
 **The cap.** A change's tests run at most a set time (the project's, 20 minutes by default), or
 3 times their measured time when that is longer; past it the change is stopped and counted **not
 run**, never timeout: a slow survivor would otherwise be scored caught. A later round runs it
 alone, with no cap.
+
+**A test run that couldn't start.** A change whose tests never gave a result, because the test
+runner refused what it was given or failed before any test ended (a test id it can't find again,
+say), is **not run**, never timeout and never killed: no test ran, so nothing caught the change.
+mutmut ends such a change with exit 255, which its own table calls a timeout; its timeouts have
+codes of their own (36, and 24, -24 or 152 for the signal that ends a change run too long). A run
+with any such change **fails**, at its end, with every other outcome kept, and names each by its
+function with why: one or a thousand, a change with no outcome is never passed over as tried. A
+test that can't be started hides every change of every function it reaches, so a run could
+otherwise read as nearly all caught having run almost no test. The cause is fixed (the test,
+most often), and the changes run again.
 
 **The memory limit.** A change's worker may use a set memory of its own beside the run's whole
 limit: its share of that limit, less a headroom of 2 GB (mutmut's own process, the pages its
@@ -315,7 +326,7 @@ Its commands: `run <module>...` (with `--tests`, `--workers`, `--only`, `--only-
 `testmap`, `stats --part k/n`, `stats-merge`, `plan`, `export`, `gather`, `baseline` and `stale`. `mutate.py --help` and the script's docstring say what
 each does.
 Exit status: 0 done; 1 a run stopped or a check failed; 2 a bad config or arguments, or changes
-not committed to what a run would test.
+not committed to what a run would test; 4 a run with changes whose test runs couldn't start.
 
 **Its tree.** A local run makes a git worktree of HEAD in the scratch folder, afresh each run, each
 submodule a worktree of the checkout's own at the commit HEAD pins (no fetch), and runs the
@@ -352,6 +363,19 @@ the run stops with what it finished, and what is left is not run, for a later ro
 before any change ran (mutmut's stats or its clean run) stops the run. The summary names the
 crashed changes, `export` lists them in its `job.json`, and `gather` and `record` count them as
 crashed and copy their names into the area's record as `crashed`.
+
+**A test run that couldn't start**, as the script does it: mutmut's fork server gives a change
+exit -1, read as 255, when its pytest session raised: mutmut raises on pytest's exit 4 (arguments
+it refuses, such as a test id not found), and anything else raised before the session ended
+lands there too. The script counts 255 not run (`UNSTARTED`). `run` ends with status 4 when any
+change has it, after its summary: how many, each function with which of its changes (`every
+change`, or mutmut's numbers for them, `<function>__mutmut_<number>` being a change's name), and
+what pytest says when given the first function's tests afresh in `mutants/`, by the ids mutmut's
+stats noted: the ids it can't find, or that it finds them all, the cause then being in the run's
+own sessions (its log). A later round runs such a change again like any left unrun (`plan
+--rest`), an outcome always standing over it; `baseline` records nothing while one is left, and
+where its loop stops names each by job and function; `gather` records them not run, names each
+by area and function, and fails; `record` says so too.
 
 **A change's session**, as the script does it: mutmut runs each change's tests in a pytest
 session of its own, given as a set and stopped at the first failure (`-x`). The plugin

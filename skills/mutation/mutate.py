@@ -50,7 +50,9 @@ changes, any the map didn't measure and those whose path varies; with `--stats`,
 stats of this commit are laid into mutants/ for mutmut to load, and its clean run is skipped
 (plugins/mutation_launch.py). At the end, and with `summary`, it prints the outcomes by file, the
 survivors by function and the crashed changes, and writes each survivor's change to
-survivors.txt.
+survivors.txt. A change whose test run couldn't start (mutmut's exit 255, `UNSTARTED`: pytest
+refused its tests, or its session raised) is not run, never a timeout; a run with any such change
+ends failed (4), naming each by its function and what pytest says of that function's tests.
 
 `preflight` makes the tree as a run does and collects every test file a job may use in its
 mutants/, as mutmut's stats collect them (with the modules named, their changes made first),
@@ -82,7 +84,7 @@ merges the jobs' catchers into <records>/catchers/<area>.json; `baseline` runs t
 round after round; `stale` names the modules changed since their latest record.
 
 Exit status: 0 done; 1 a run stopped (a real failure, the memory limit, nothing to run) or a
-check failed; 2 a bad config or arguments.
+check failed; 2 a bad config or arguments; 4 a run with changes whose test runs couldn't start.
 """
 
 import argparse
@@ -123,9 +125,22 @@ CRASHED = 1000
 # A change whose session passed its cap (plugins/mutation_change.py) ends with this code: not
 # run, for a later round that runs it alone, uncapped. Never a timeout, which counts as caught.
 CAPPED = 38
+# What a change's worker ends with when its pytest run raised rather than ran (mutmut's fork
+# server: `except Exception: exit_code = -1`, which the system reads as 255): pytest refused its
+# arguments (its exit 4, which mutmut raises on: a test id it can't find again, say), or the
+# session raised some other way before it ended. mutmut's own table calls it a timeout, and a
+# timeout counts as caught; but no test's result decided it, so nothing caught the change: not
+# run. mutmut's timeouts have their own codes: 36, and the signal that ends a change run too long
+# (SIGXCPU) as 24, -24 or 152.
+UNSTARTED = 255
+# A run with any such change ends failed (`run`'s exit status), at its end, with every outcome
+# kept, and names each: a change with no outcome is never passed over as tried, one or a
+# thousand. A test that can't be started hides every change of every function it reaches; a
+# change that itself breaks pytest's start hides only itself.
+UNSTARTED_EXIT = 4
 OUTCOME = {1: "killed", 3: "killed", OUT_OF_MEMORY: "not run", 0: "survived", 5: "no tests",
            33: "no tests", 34: "skipped",
-           36: "timeout", 24: "timeout", -24: "timeout", 152: "timeout", 255: "timeout",
+           36: "timeout", 24: "timeout", -24: "timeout", 152: "timeout", UNSTARTED: "not run",
            37: "type check", CRASHED: "crashed", CAPPED: "not run", None: "not run"}  # fmt: skip
 # A change run again in a later round, though it has an exit code: stopped past its cap (alone,
 # uncapped) or past its worker's memory limit (with fewer workers beside it).
@@ -988,6 +1003,12 @@ def run(args) -> int:
     if code and not stopped:
         code, stopped = past_crashes(args, code)
     summary(None)
+    # Any change whose test run couldn't start: the run ends failed, and names each, rather than
+    # end as a run whose changes were all tried.
+    lost = unstarted(codes(MUTANTS / "src"))
+    if lost and not stopped:
+        print(unstarted_report(lost, why_unstarted(next(iter(lost)))))
+        return UNSTARTED_EXIT
     return 1 if stopped else code
 
 
@@ -1265,6 +1286,100 @@ def counted(by_file_codes: dict[str, dict[str, int | None]]):
     return by_file, by_fn, survivors
 
 
+def unstarted(by_file_codes: dict[str, dict[str, int | None]]) -> dict[str, tuple[list[int], int]]:
+    """The functions with changes whose test run couldn't start (`UNSTARTED`), as mutmut names
+    them (`pkg.money.x_total`): for each, those changes by mutmut's numbers for them, and how many
+    changes it has; the most first."""
+    lost: dict[str, list[int]] = defaultdict(list)
+    of: Counter = Counter()
+    for keys in by_file_codes.values():
+        for name, code in keys.items():
+            fn, number = name.rsplit("__mutmut_", 1)
+            of[fn] += 1
+            if code == UNSTARTED:
+                lost[fn].append(int(number))
+    most_first = sorted(lost.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    return {fn: (sorted(ns), of[fn]) for fn, ns in most_first}
+
+
+def _spans(numbers: list[int]) -> str:
+    """Sorted numbers as their runs: 1, 2, 3, 7 is "1-3, 7"."""
+    runs: list[list[int]] = []
+    for n in numbers:
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
+def unstarted_lines(lost: dict[str, tuple[list[int], int]]) -> list[str]:
+    """Each function with changes whose test run couldn't start, and which of its changes
+    (`<function>__mutmut_<number>` is a change's name)."""
+    out = []
+    for fn, (ns, of) in lost.items():
+        some = ("change " if len(ns) == 1 else "changes ") + _spans(ns)
+        out.append(f"  {len(ns):5} of {of:5}  {fn}: {'every change' if len(ns) == of else some}")
+    return out
+
+
+def unstarted_count(lost: dict[str, tuple[list[int], int]]) -> str:
+    """How many changes' test runs couldn't start, in words: what every report of them starts
+    with."""
+    total = sum(len(ns) for ns, _ in lost.values())
+    if total == 1:
+        return (f"1 change's test run couldn't start (mutmut's exit {UNSTARTED}): it is not run, "
+                "and doesn't count as caught")  # fmt: skip
+    return (f"{total} changes' test runs couldn't start (mutmut's exit {UNSTARTED}): they are not "
+            "run, and none of them counts as caught")  # fmt: skip
+
+
+def unstarted_report(lost: dict[str, tuple[list[int], int]], why: str) -> str:
+    """What a run that ends failed on its unstarted changes says: how many, each by its function
+    and mutmut's number for it, what pytest says of the tests of the first function (`why`), and
+    what to do."""
+    return "\n".join([
+        f"\n{unstarted_count(lost)}. By function, of its changes:",
+        *unstarted_lines(lost),
+        why,
+        "A function with every change unstarted has a test pytest can't start: fix the test. One "
+        "with a few has changes that may themselves break pytest's start. Then run these changes "
+        "again (--only, or a later round, which runs the changes not run).",
+    ])  # fmt: skip
+
+
+def why_unstarted(function: str) -> str:
+    """What pytest says when it is given a function's tests as mutmut gives them to a change's
+    session, by their ids as its stats noted them, in the last run's mutants/: the ids it can't
+    find (its exit 4, which is a worker's `UNSTARTED`), or that it finds them all when asked
+    afresh."""
+    try:
+        stats = json.loads((MUTANTS / STATS_FILE).read_text())
+        ids = sorted(stats["tests_by_mangled_function_name"][function])
+    except (OSError, ValueError, KeyError):
+        return (f"mutmut's stats in {MUTANTS} don't name the tests of {function}, so pytest "
+                "wasn't asked why.")  # fmt: skip
+    code = 0
+    for at in range(0, len(ids), 500):  # as arguments, a few hundred at a time
+        cmd = [tree_python(), "-m", "pytest", *COLLECT_ARGS, *PYTEST_ARGS, *ids[at : at + 500]]
+        r = subprocess.run(cmd, cwd=MUTANTS, env=mutants_env(""), capture_output=True,  # noqa: S603
+                           text=True)  # fmt: skip
+        said =[x.strip() for x in (r.stdout + r.stderr).splitlines() if x.startswith("ERROR")]
+        code = code or r.returncode
+        if r.returncode == 4 and said:
+            return (
+                f"pytest, given the {len(ids)} tests of {function} by the ids mutmut's stats "
+                "noted, refuses them (its exit 4):\n"
+                + "\n".join(f"  {x}" for x in said[:10])
+                + "\nAn id pytest can't find again isn't the same in every process (it holds a "
+                "process id, a temporary path, a time, an object's address) or isn't one pytest "
+                "reads back as it wrote it."
+            )
+    return (f"pytest, given the {len(ids)} tests of {function} by the ids mutmut's stats noted, "
+            f"finds them when asked afresh (its exit {code}): the cause is in the run's own "
+            f"sessions; see {WORK / 'mutmut.log'}.")  # fmt: skip
+
+
 def summary(_args) -> int:
     """The outcomes by file and the survivors by function, and each survivor's change."""
     by_file, by_fn, survivors = outcomes(MUTANTS / "src")
@@ -1477,10 +1592,10 @@ def unread_of(dirs: list[Path]) -> set[str]:
 
 
 def unrun_rank(code: int | None) -> int:
-    """How far a change's exit code got: none (0), capped or stopped past its worker's memory
-    limit (1: run again alone), an outcome (2). A later run's stands over an earlier one's of the
-    same or less."""
-    return 0 if code is None else 1 if code in ALONE else 2
+    """How far a change's exit code got: none (0); capped, stopped past its worker's memory
+    limit, or its test run unstarted (1: run again), an outcome (2). A later run's stands over an
+    earlier one's of the same or less."""
+    return 0 if code is None else 1 if code in ALONE or code == UNSTARTED else 2
 
 
 def outcomes_of(dirs: list[Path]) -> tuple[dict[str, Counter], list[str]]:
@@ -1494,10 +1609,12 @@ def record(args) -> int:
         by_file, _ = outcomes_of([Path(d) for d in args.from_])
         dropped = drops_of([Path(d) for d in args.from_])
         crashed = crashed_in(merged([Path(d) for d in args.from_]))
+        lost = unstarted(merged([Path(d) for d in args.from_]))
     else:
         by_file, _, _ = outcomes(MUTANTS / "src")
         dropped = drops_in(DROPPED, None, "local")
         crashed = crashed_in(codes(MUTANTS / "src"))
+        lost = unstarted(codes(MUTANTS / "src"))
     if not by_file:
         print("no run yet")
         return 1
@@ -1517,6 +1634,9 @@ def record(args) -> int:
         print(f"it dropped {len(dropped)} tests: settle each before the record is committed")
     if crashed:
         print(f"{len(crashed)} changes crashed mutmut: look into each")
+    if lost:
+        print(f"{unstarted_count(lost)}: run them again once their cause is fixed")
+        print("\n".join(unstarted_lines(lost)))
     return 0
 
 
@@ -2050,7 +2170,8 @@ def rest_jobs(jobs: dict[str, Path]) -> tuple[list[dict], dict[str, list[str]]]:
     """Jobs for the changes the runs left unrun, each baseline job's, with those stopped past
     their worker's memory, split by its estimates and pace among jobs of as many workers as its
     memory allows (`rest_workers_for`), a change stopped past its cap in a job of its own
-    (uncapped there), and each new job's changes. A change stopped past its memory with a worker
+    (uncapped there), and each new job's changes. A change whose test run couldn't start is one
+    left unrun: run again, its cause fixed or not. A change stopped past its memory with a worker
     alone is left not run, and said."""
     by_source: dict[str, list[tuple[str, Path]]] = defaultdict(list)
     for name, d in jobs.items():
@@ -2071,7 +2192,8 @@ def rest_jobs(jobs: dict[str, Path]) -> tuple[list[dict], dict[str, list[str]]]:
             print(f"{source}: left not run, stopped past its memory with a worker alone: "
                   f"{' '.join(gone)}", file=sys.stderr)  # fmt: skip
         unrun = sorted(n for n, c in codes_now
-                       if c is None or c == OUT_OF_MEMORY and n not in spent)  # fmt: skip
+                       if c is None or c == UNSTARTED
+                       or c == OUT_OF_MEMORY and n not in spent)  # fmt: skip
         capped = sorted(n for n, c in codes_now if c == CAPPED)
         workers = rest_workers_for(need_of(dirs))
         parts = [(these, workers) for these in split_unrun(named, unrun, workers)]
@@ -2459,7 +2581,8 @@ def gather(args) -> int:
     and its survivors kept for the sweep. A job run again in a later run replaces the earlier
     one, and the jobs finishing a job's changes add theirs to its; an area with a job that ran
     nothing (stopped before its first change, with nothing finished for it since) is not
-    recorded."""
+    recorded. An area with changes whose test run couldn't start is recorded with them not run,
+    each named by function, and the gathering fails (1)."""
     jobs = downloaded(args.run)
     unread_at_head([d for d in jobs.values()
                     if not json.loads((d / "job.json").read_text()).get("unreached")])  # fmt: skip
@@ -2523,12 +2646,16 @@ def gather(args) -> int:
     for area, dirs, _ in kept:
         for n in crashed_in(merged(dirs)):
             print(f"{slug(area)}: {n} crashed mutmut: look into it")
+    # A change whose test run couldn't start is recorded not run, never as caught, and said.
+    lost = said_unstarted({slug(a): unstarted(merged(ds)) for a, ds in sorted(by_area.items())},
+                          f"{COMMAND} baseline --jobs <their jobs>, or a rest round")  # fmt: skip
+    print(lost, end="")
     if unrun:
         print(f"ran nothing, so their areas are not recorded: {' '.join(sorted(unrun))}")
     if differ:
         print("changed between the runs, so their areas are not recorded (run them again on "
               f"one commit): {' '.join(differ)}")  # fmt: skip
-    return 1 if unrun or differ else 0
+    return 1 if unrun or differ or lost else 0
 
 
 # ---- the baseline's loop, and staleness ---------------------------------------------------------
@@ -2611,9 +2738,36 @@ def unrun_after(runs: list[str]) -> tuple[list[str], int]:
     for s, ds in by_source.items():
         if s not in empty:
             spent = spent_of(ds)
-            left += sum(c is None or c in ALONE and n not in spent
+            left += sum(c is None or c == UNSTARTED or c in ALONE and n not in spent
                         for keys in merged(ds).values() for n, c in keys.items())  # fmt: skip
     return empty, left
+
+
+def unstarted_after(runs: list[str]) -> str:
+    """The changes whose test run couldn't start, over every run so far, by baseline job and
+    function, and what to do about them; nothing when there are none."""
+    jobs = downloaded(runs)
+    by_source: dict[str, list[Path]] = {}
+    for name, d in jobs.items():
+        by_source.setdefault(source_of(name), []).append(d)
+    lost = {s: unstarted(merged(ds)) for s, ds in sorted(by_source.items())}
+    jobs_again = " ".join(s for s, these in lost.items() if these)
+    return said_unstarted(lost, f"{COMMAND} baseline --jobs {jobs_again}")
+
+
+def said_unstarted(by: dict[str, dict[str, tuple[list[int], int]]], again: str) -> str:
+    """Each job's (or area's) changes whose test run couldn't start, by function, and what to
+    do, `again` the command that runs them again; nothing when none has any."""
+    by = {name: lost for name, lost in by.items() if lost}
+    if not by:
+        return ""
+    whole = {f"{name} {fn}": found for name, lost in by.items() for fn, found in lost.items()}
+    out = [f"{unstarted_count(whole)}. By function, of its changes:"]
+    for name, lost in by.items():
+        out += [f" {name}:", *unstarted_lines(lost)]
+    out.append("Each job's log says what pytest refused. Fix the test that can't be started (a "
+               f"function with every change unstarted has one), then run them again: {again}")  # fmt: skip
+    return "\n".join(out) + "\n"
 
 
 def load_state(args) -> dict:
@@ -2633,7 +2787,9 @@ def baseline(args) -> int:
     once its cause is fixed); changes left unrun start a `rest` run over every run so far, round
     after round, until none is left; then every area is recorded. Its runs are kept in the state
     file, so it picks up where it stopped (`--new` starts afresh). It stops too when a round
-    leaves as many unrun as the one before, or after `--rounds` rest rounds."""
+    leaves as many unrun as the one before, or after `--rounds` rest rounds. A change whose test
+    run couldn't start is one left unrun, so a later round runs it again and nothing is recorded
+    while one is left; where the loop stops with any, it names each by job and function."""
     state = load_state(args)
     repo, ref = state["repo"], state["ref"]
     if not repo:
@@ -2654,15 +2810,18 @@ def baseline(args) -> int:
         if empty:
             print(f"ran nothing: {' '.join(empty)}. Find the cause in their logs, fix it, "
                   f"then: {COMMAND} baseline --jobs {' '.join(empty)}")  # fmt: skip
+            print(unstarted_after(state["runs"]), end="")
             return 1
         if not left:
             break
         rounds = state["left"]
         if rounds and left >= rounds[-1]:
             print(f"{left} changes still unrun, as many as the round before: stopped")
+            print(unstarted_after(state["runs"]), end="")
             return 1
         if len(rounds) >= args.rounds:
             print(f"{left} changes still unrun after {len(rounds)} rounds: stopped")
+            print(unstarted_after(state["runs"]), end="")
             return 1
         rounds.append(left)
         inputs = {"rest": " ".join(state["runs"]), "parallel": str(args.parallel)}

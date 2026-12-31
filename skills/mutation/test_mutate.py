@@ -193,6 +193,30 @@ def test_outcomes_are_counted_by_file_and_the_odd_ones_count_as_not_run(tmp_path
     }  # fmt: skip
 
 
+def test_a_change_whose_test_run_couldnt_start_is_not_run_and_a_timeouts_own_codes_are_timeouts(
+    tmp_path,
+):
+    """mutmut's 255 is its worker's pytest run raising before any test's result (agents#53): not
+    run, never a timeout, which counts as caught. Its timeouts keep their own codes."""
+    meta(tmp_path, "pkg/money.py", [255, 36, 24, -24, 152, 1])
+    assert mutate.UNSTARTED == 255
+    by_file, _, _ = mutate.outcomes(tmp_path)
+    c = mutate.counts(by_file)
+    assert {k: c[k] for k in mutate.COUNTED} == {
+        "killed": 1, "timeout": 4, "survived": 0, "no tests": 0, "crashed": 0, "not run": 1,
+    }  # fmt: skip
+    # named by its function, with which of its changes
+    assert mutate.unstarted(mutate.codes(tmp_path)) == {"pkg.money.py.x_f": ([1], 6)}
+    meta(tmp_path, "pkg/money.py", [255, 255, 255, 1, 255, 0, 255])
+    meta(tmp_path, "pkg/ledger/post.py", [255, 255])
+    lost = mutate.unstarted(mutate.codes(tmp_path))
+    assert mutate.unstarted_lines(lost) == [
+        "      5 of     7  pkg.money.py.x_f: changes 1-3, 5, 7",
+        "      2 of     2  pkg.ledger.post.py.x_f: every change",
+    ]
+    assert mutate.unstarted_count(lost).startswith("7 changes' test runs couldn't start (mutmut")
+
+
 def test_a_record_keeps_the_first_run_then_the_settling_one_with_each_files_content(tmp_path):
     meta(tmp_path, "pkg/money.py", [1, 0, 0])
     first, _, _ = mutate.outcomes(tmp_path)
@@ -912,6 +936,7 @@ def test_the_baseline_stops_on_a_job_that_ran_nothing_or_a_round_that_gains_noth
     monkeypatch.setattr(mutate, "wait", lambda repo, run: [])
     monkeypatch.setattr(mutate, "gather", lambda a: pytest.fail("nothing to record"))
     monkeypatch.setattr(mutate, "unrun_after", lambda runs: (["store-5"], 10))
+    monkeypatch.setattr(mutate, "unstarted_after", lambda runs: "")
     assert mutate.main(["baseline"]) == 1
     assert "then: tools/mutate baseline --jobs store-5" in capsys.readouterr().out
     # Fixed, it's run again by name, and the loop goes on where it stopped.
@@ -1079,7 +1104,8 @@ else:
 # which waits to be stopped; then its outcome (the code it ended with) written as mutmut writes
 # it, and a survivor. Through the launcher (FAKE_LAUNCH): "stats", its stats session alone, then
 # its stats file; "run" on stats laid in, neither session (its stats loaded, its clean run
-# skipped).
+# skipped). With FAKE_CODE, the change ends with that code and no worker waits; with FAKE_STATS,
+# the run keeps those as its stats, as mutmut does in mutants/.
 FAKE_MUTMUT = rf"""
 import json, os, shutil, subprocess, sys, tomllib
 from pathlib import Path
@@ -1118,12 +1144,17 @@ if launch == "stats":
         "duration_by_test": {{"tests/test_money.py::test_total": 0.5}}, "stats_time": 1.0,
         "function_hashes": {{}}, "config_fingerprint": {{"test_selection": "x"}}}}))
     sys.exit(0)
-held = "import signal; signal.pause()"
-named = f'exec -a "mutmut: {{name}}" "$0" -c "{{held}}"'
-worker = subprocess.run(["bash", "-c", named, sys.executable])
+if os.environ.get("FAKE_STATS"):
+    Path("mutants/mutmut-stats.json").write_text(os.environ["FAKE_STATS"])
+if os.environ.get("FAKE_CODE"):
+    code = int(os.environ["FAKE_CODE"])
+else:
+    held = "import signal; signal.pause()"
+    named = f'exec -a "mutmut: {{name}}" "$0" -c "{{held}}"'
+    code = subprocess.run(["bash", "-c", named, sys.executable]).returncode
 meta = Path("mutants/src/pkg/money.py.meta")
 meta.parent.mkdir(parents=True, exist_ok=True)
-meta.write_text(json.dumps({{"exit_code_by_key": {{name: worker.returncode,
+meta.write_text(json.dumps({{"exit_code_by_key": {{name: code,
                                                  "pkg.money.x_total__mutmut_2": 0}}}}))
 print("2/2  done")
 """
@@ -1313,6 +1344,58 @@ def test_a_run_stops_a_worker_past_its_memory_and_ends_with_the_outcomes_and_sur
     assert settings["pytest_add_cli_args_test_selection"] == ["tests/test_money.py"]
     assert len(mutmut_runs(stand_ins)) == 1
     assert mutate.summary(None) == 0
+
+
+def _stats(*tests):
+    return json.dumps({"tests_by_mangled_function_name": {"pkg.money.x_total": list(tests)}})
+
+
+def test_a_run_with_a_change_whose_test_run_couldnt_start_fails_and_names_it_and_why(
+    proj, stand_ins, monkeypatch, capsys
+):
+    """mutmut ends a change with 255 when its pytest run raised, as on a test id pytest can't find
+    again: the run counts it not run, ends failed (4) with its other outcomes kept, and names the
+    change by its function with what pytest says of that function's tests."""
+    monkeypatch.setenv("FAKE_CODE", "255")
+    monkeypatch.setenv("FAKE_STATS", _stats("tests/test_money.py::test_total",
+                                            "tests/test_money.py::test_gone"))  # fmt: skip
+    got = mutate.main(["run", "pkg/money.py"])
+    out = capsys.readouterr().out
+    assert got == mutate.UNSTARTED_EXIT == 4, out
+    by_file, _, survivors = mutate.outcomes(mutate.MUTANTS / "src")
+    assert dict(by_file["pkg/money.py"]) == {"not run": 1, "survived": 1}, "never a timeout"
+    assert "1 survivors" in out and survivors == ["pkg.money.x_total__mutmut_2"]
+    assert ("\n1 change's test run couldn't start (mutmut's exit 255): it is not run, and doesn't "
+            "count as caught. By function, of its changes:\n"
+            "      1 of     2  pkg.money.x_total: change 1\n"
+            "pytest, given the 2 tests of pkg.money.x_total by the ids mutmut's stats noted, "
+            "refuses them (its exit 4):\n  ERROR: not found: ") in out  # fmt: skip
+    assert "tests/test_money.py::test_gone" in out.split("refuses them")[1]
+    # its record says so too
+    assert mutate.record(args(name="core", first=True, from_=None)) == 0
+    assert json.loads((proj / "records" / "core.json").read_text())["first"]["not run"] == 1
+    said = capsys.readouterr().out
+    assert "1 change's test run couldn't start" in said and "pkg.money.x_total: change 1" in said
+    # ids pytest finds when asked afresh: the cause is in the run's own sessions
+    monkeypatch.setenv("FAKE_STATS", _stats("tests/test_money.py::test_total"))
+    assert mutate.main(["run", "pkg/money.py"]) == 4
+    out = capsys.readouterr().out
+    assert "finds them when asked afresh (its exit 0): the cause is in the run's own" in out
+    # and stats that don't name the function's tests
+    monkeypatch.setenv("FAKE_STATS", json.dumps({"tests_by_mangled_function_name": {}}))
+    assert mutate.main(["run", "pkg/money.py"]) == 4
+    assert "don't name the tests of pkg.money.x_total" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("code", [36, 24, -24, 152])
+def test_a_run_whose_change_timed_out_by_mutmuts_own_codes_counts_it_a_timeout_and_passes(
+    proj, stand_ins, monkeypatch, capsys, code
+):
+    monkeypatch.setenv("FAKE_CODE", str(code))
+    assert mutate.main(["run", "pkg/money.py"]) == 0
+    by_file, _, _ = mutate.outcomes(mutate.MUTANTS / "src")
+    assert dict(by_file["pkg/money.py"]) == {"timeout": 1, "survived": 1}
+    assert "couldn't start" not in capsys.readouterr().out
 
 
 def test_a_run_past_the_memory_limit_is_stopped_and_fails(proj, stand_ins, monkeypatch, capsys):
@@ -2017,6 +2100,70 @@ def test_a_capped_change_runs_again_alone_in_a_later_round_and_never_over_an_out
     assert mutate.merged(list(jobs.values()))[users] == {
         n[1]: 1, n[2]: 1, n[3]: 0, n[4]: capped}  # fmt: skip
     assert mutate.rest_jobs(jobs)[1] == {"auth-1.r2-1": [n[4]]}
+
+
+def test_a_change_whose_test_run_couldnt_start_runs_again_in_a_later_round_and_is_named(
+    proj, capsys
+):
+    """An unstarted change is one left unrun: a later round runs it again, an outcome stands over
+    it and it never undoes one; gathering records it not run, names it and fails."""
+    users = "pkg/auth/users.py"
+    n = [f"pkg.auth.users.py.x_f__mutmut_{i}" for i in range(5)]  # n[1] .. n[4]
+    jobs = {"auth-1": _job("1", "auth-1", "auth", users, [1, 255, None, 255])}
+    assert mutate.unrun_after(["1"]) == ([], 3)
+    _, names = mutate.rest_jobs(jobs)
+    assert names == {"auth-1.r1-1": [n[2], n[3], n[4]]}
+    jobs["auth-1.r1-1"] = _job("2", "auth-1.r1-1", "auth", users, [255, 0, 1, 255])
+    assert mutate.merged(list(jobs.values()))[users] == {n[1]: 1, n[2]: 0, n[3]: 1, n[4]: 255}
+    assert mutate.unrun_after(["1", "2"]) == ([], 1)
+    assert mutate.rest_jobs(jobs)[1] == {"auth-1.r2-1": [n[4]]}
+    assert mutate.unstarted_after(["1", "2"]) == (
+        "1 change's test run couldn't start (mutmut's exit 255): it is not run, and doesn't "
+        "count as caught. By function, of its changes:\n"
+        " auth-1:\n"
+        "      1 of     4  pkg.auth.users.py.x_f: change 4\n"
+        "Each job's log says what pytest refused. Fix the test that can't be started (a function "
+        "with every change unstarted has one), then run them again: "
+        "tools/mutate baseline --jobs auth-1\n"
+    )
+    _job("1", "core-1", "core", "pkg/money.py", [1, 0])
+    assert mutate.gather(argparse.Namespace(run=["1", "2"], no_record=False)) == 1
+    out = capsys.readouterr().out
+    assert "1 change's test run couldn't start" in out
+    assert " auth:\n      1 of     4  pkg.auth.users.py.x_f: change 4\n" in out
+    first = json.loads((proj / "records" / "baseline-auth.json").read_text())["first"]
+    assert (first["killed"], first["timeout"], first["survived"], first["not run"]) == (2, 0, 1, 1)
+    # with none, nothing is said and the gathering passes
+    _job("3", "auth-1.r2-1", "auth", users, [None, None, None, 1])
+    assert mutate.unstarted_after(["1", "2", "3"]) == ""
+    assert mutate.gather(argparse.Namespace(run=["1", "2", "3"], no_record=False)) == 0
+    assert "couldn't start" not in capsys.readouterr().out
+
+
+def test_the_baseline_names_the_changes_whose_test_run_couldnt_start_where_it_stops(
+    monkeypatch, capsys
+):
+    """Nothing is recorded while one is left: the loop runs them again, and stops when a round
+    gains nothing, naming them."""
+    users = "pkg/auth/users.py"
+    started = []
+
+    def dispatch(repo, ref, inputs):
+        started.append(inputs)
+        return str(len(started))
+
+    monkeypatch.setattr(mutate, "dispatch", dispatch)
+    monkeypatch.setattr(mutate, "wait", lambda repo, run: ["auth-1"])
+    monkeypatch.setattr(mutate, "gather", lambda a: pytest.fail("nothing to record"))
+    _job("1", "auth-1", "auth", users, [1, 255, 255])
+    _job("2", "auth-1.r1-1", "auth", users, [None, 255, 255])
+    assert mutate.main(["baseline"]) == 1
+    assert started[1] == {"rest": "someone/proj:1", "parallel": "20"} and len(started) == 2
+    out = capsys.readouterr().out
+    assert "2 changes still unrun, as many as the round before: stopped\n2 changes' test runs "\
+           "couldn't start (mutmut's exit 255)" in out  # fmt: skip
+    assert " auth-1:\n      2 of     3  pkg.auth.users.py.x_f: changes 2-3\n" in out
+    assert out.rstrip().endswith("then run them again: tools/mutate baseline --jobs auth-1")
 
 
 def test_a_change_stopped_past_its_workers_memory_runs_again_with_more_until_one_worker(
