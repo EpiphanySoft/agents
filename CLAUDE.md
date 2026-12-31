@@ -334,7 +334,8 @@ stay as they are spelled (an API's `ERROR_CANCELLED`, a product's own name).
 # Messages an app shows
 
 What a program shows its user follows these rules. The first ones are for a value that is wrong or
-an action that fails or is refused (an error, a refusal, a toast); the last covers every message.
+an action that fails or is refused (an error, a refusal, a toast), the next for a question asked
+before an action, and the rest for every message.
 
 - **Which form: can the screen point at the value to change?** When the fix is to change a value,
     the message is on that value's field, which is highlighted (a red border), in the field form
@@ -361,9 +362,26 @@ an action that fails or is refused (an error, a refusal, a toast); the last cove
     a filler such as "(try again later)" or "(contact an admin)" unless that is the remedy.
 - **What works, not what doesn't**: a limit's message names the limit ("must be less than 254
     characters"), never what the value is over.
-- **Each problem has a stable code** (`name-required`, `name-too-long`), from which its words are
-    made: code and tests tell problems apart by the code, so the words can change, or be translated,
-    without a test changing.
+- **The question form**, for a question an app asks before an action: a question is neither a
+    wrong value nor a failed action, so it takes neither form. It says what will change, then what
+    that means: "<what will change>? <what it means>": "Change 2024's filed figures? Its gains move
+    by $1,240.00". Its values come as parts, drawn as anywhere else (an amount masked or colored by
+    its sign), and its code is in the `question.` family.
+- **A question names its answers by code**, from a small set a project shares across its
+    questions, each answer one the program acts on. Cancelling is never an answer: it leaves the
+    action untaken, and every question offers it.
+- **Several questions are shown one per dialog, in a series**, so each can explain itself and none
+    is skimmed. The first has Cancel and Next, on the right; a middle one has Back on the left and
+    Cancel and Next on the right; the last has Confirm in Next's place, with Back on the left when
+    there was a question before it. A question alone has Cancel and Confirm.
+- **Each message has a stable code** (`name-required`, `name-too-long`), from which its words are
+    made: code and tests tell problems (and questions) apart by the code, so the words can change,
+    or be translated, without a test changing.
+- **A code's shape is `[<family>.]<subject>-<problem>`.** The subject is a noun phrase with its
+    modifiers first, so dropping words from the left generalizes it (`bitcoin-address-invalid` is
+    an `address-invalid`); a family is a dot namespace for a kind of message (`activity.`,
+    `alert.`, `question.`); the problem is a word from the project's own listed vocabulary
+    (`required`, `too-long`, `invalid`).
 - **One table of codes to templates** holds every message's words; a call site names a code and its
     values and never builds words. The templates are a subset of ICU MessageFormat (`{name}`,
     `{n, number}`, `{n, plural, one {…} other {…}}`, `{x, select, … other {…}}`) with FormatJS's
