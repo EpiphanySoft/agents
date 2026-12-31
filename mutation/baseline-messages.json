@@ -17,7 +17,7 @@
     "crashed": 0,
     "not run": 0,
     "files": {
-      "messages/messages.py": {
+      "messages.py": {
         "killed": 784,
         "timeout": 9,
         "survived": 78,
@@ -28,9 +28,9 @@
     }
   },
   "modules": [
-    "messages/messages.py"
+    "messages.py"
   ],
   "first_content": {
-    "messages/messages.py": "5328c032b5f0856b813f8d80ee98c178f442351f"
+    "messages.py": "5328c032b5f0856b813f8d80ee98c178f442351f"
   }
 }

@@ -1,6 +1,7 @@
 """Tests for mutate.py, against a tiny project in a throwaway git repository (`proj`): its config,
 src/pkg/, its tests, and stand-ins for mutmut, the tree's Python, its install, gh and git where a
-test needs them. Nothing reaches GitHub. Needs pytest; the test map's test, coverage.
+test needs them; and a flat project beside it (`flat`). Nothing reaches GitHub. Needs pytest; the
+test map's test, coverage.
 
     python -m pytest skills/mutation/test_mutate.py
 """
@@ -3140,3 +3141,219 @@ def launch_diff(where, name):
     cmd = [sys.executable, "-c", "import sys; from mutmut.__main__ import cli; cli()", "show", name]
     r = subprocess.run(cmd, cwd=where, capture_output=True, text=True, timeout=60)  # noqa: S603
     return r.stdout
+
+
+# ---- a flat layout ----------------------------------------------------------------------------
+
+FLAT_CONFIG = """\
+command = "tools/mutate"
+project = "lib"
+layout = "flat"
+package = "calc"
+tests = "."
+also_copy = ["cases.json"]
+scratch = ".dev"
+records = "records"
+install = [["fake-install"]]
+
+[areas]
+default = "calc"
+"""
+
+CALC = "def double(n):\n    return n * 2\n"
+
+TEST_CALC = """\
+import json
+from pathlib import Path
+
+from calc import double
+
+CASES = json.loads((Path(__file__).parent / "cases.json").read_text())
+
+
+def test_double():
+    assert [double(n) for n, _ in CASES] == [m for _, m in CASES]
+"""
+
+# mutmut over a flat project, by the settings the run wrote alone: it copies its `source_paths`
+# and `also_copy` into mutants/, puts mutants/ ahead on the path as mutmut does, runs the tests it
+# was given there once, and gives each module of `only_mutate` two changes, named as mutmut names
+# them from the module's path, one killed and one a survivor.
+FLAT_MUTMUT = rf"""
+import json, os, shutil, subprocess, sys, tomllib
+from pathlib import Path
+open(os.environ["FAKE_LOG"], "a").write("mutmut " + " ".join(sys.argv[1:]) + "\n")
+settings = tomllib.loads(Path("pyproject.toml").read_text())["tool"]["mutmut"]
+for part in [*settings["source_paths"], *settings["also_copy"]]:
+    at = Path("mutants") / part
+    at.parent.mkdir(parents=True, exist_ok=True)
+    if Path(part).is_dir():
+        shutil.copytree(part, at, dirs_exist_ok=True)
+    else:
+        shutil.copy2(part, at)
+path = os.pathsep.join([str(Path("mutants").resolve()), os.environ.get("PYTHONPATH", "")])
+cmd = [{sys.executable!r}, "-m", "pytest", "--rootdir=.", "--tb=native", "-x", "-q",
+       *settings["pytest_add_cli_args_test_selection"], *settings["pytest_add_cli_args"]]
+r = subprocess.run(cmd, cwd="mutants", env={{**os.environ, "MUTANT_UNDER_TEST": "", "PYTHONPATH": path}},
+                   capture_output=True, text=True)
+if r.returncode:
+    print(r.stdout + r.stderr + "Failed to run clean test")
+    sys.exit(1)
+for module in settings["only_mutate"]:
+    name = module.removesuffix(".py").replace("/", ".").removeprefix("src.") + ".x_double__mutmut_"
+    Path(f"mutants/{{module}}.meta").write_text(
+        json.dumps({{"exit_code_by_key": {{name + "1": 1, name + "2": 0}}}}))
+print("2/2  done")
+"""
+
+
+@pytest.fixture
+def flat(proj, monkeypatch):
+    """A flat project in the repository, committed, its config set up: lib/calc.py, its test, the
+    test's data and a conftest.py beside it, a file that is none of them, and no pyproject.toml."""
+    write(proj / "flat.toml", FLAT_CONFIG)
+    write(proj / "lib" / "calc.py", CALC)
+    write(proj / "lib" / "test_calc.py", TEST_CALC)
+    write(proj / "lib" / "conftest.py", "")
+    write(proj / "lib" / "cases.json", "[[1, 2], [3, 6]]\n")
+    write(proj / "lib" / "notes.py", "NOTES = 1\n")
+    commit(proj)
+    monkeypatch.setenv("PYTHONPATH", str(proj / "lib"))
+    mutate.setup(proj / "flat.toml")
+    return proj
+
+
+def test_the_layout_is_src_and_tests_unless_the_config_says_flat(proj, flat):
+    assert (mutate.SOURCE_DIR, mutate.TESTS_DIR, mutate.ALSO_COPY) == ("", "", ["cases.json"])
+    assert mutate.src_path("calc.py") == "calc.py" and mutate.repo_path("calc.py") == "lib/calc.py"
+    assert mutate.mutants_src() == mutate.MUTANTS == mutate.TREE / "lib" / "mutants"
+    mutate.setup(proj / "mutation.toml")
+    assert (mutate.SOURCE_DIR, mutate.TESTS_DIR, mutate.ALSO_COPY) == ("src", "tests", [])
+    assert mutate.src_path("pkg/money.py") == "src/pkg/money.py"
+    assert mutate.module_of("src/pkg/money.py") == "pkg/money.py"
+    assert mutate.repo_path("pkg/money.py") == "app/src/pkg/money.py"
+    assert mutate.mutants_src() == mutate.MUTANTS / "src"
+    assert mutate.source_paths(mutate.PROJECT) == ["src"]
+    assert mutate.test_paths(mutate.PROJECT) == ["tests"]
+    assert mutate.measured_module("/ci/repo/app/src/pkg/ledger/post.py") == "pkg/ledger/post.py"
+    assert mutate.measured_module("/ci/repo/app/tests/test_money.py") is None
+
+
+def test_a_flat_layout_names_its_modules_and_tests_from_the_project_folder(flat):
+    """The code and the tests sit in the project folder itself: a module and a test file are
+    named by their paths from there, and what the tests read is theirs too."""
+    assert mutate.project_modules() == {"calc.py": 2}
+    assert [mutate.test_name(f) for f in mutate.fast_tests()] == ["test_calc.py"]
+    assert mutate.tests_for(["calc.py"], ["somewhere/test_more.py"]) == [
+        "test_calc.py", "test_more.py"]  # fmt: skip
+    assert mutate.under_test(["calc.py"], ["test_calc.py"]) == [
+        "lib/calc.py", "lib/test_calc.py", "lib/cases.json"]  # fmt: skip
+    assert mutate.under_test(["calc.py"], []) == ["lib/calc.py"]
+    # mutmut's code is the package alone, never the folder whole; the tests' files are named
+    assert mutate.source_paths(mutate.PROJECT) == ["calc.py"]
+    assert mutate.test_paths(mutate.PROJECT) == ["conftest.py", "test_calc.py", "cases.json"]
+    assert mutate.is_test_file("test_calc.py")
+    assert not mutate.is_test_file("calc.py") and not mutate.is_test_file("deep/test_x.py")
+    named = git(flat, "hash-object", "lib/calc.py").stdout.strip()
+    assert mutate.head_blobs() == {"calc.py": named}
+    assert mutate.current(["calc.py"]) == [named]
+    assert mutate.area_of("calc.py") == "calc"
+    assert mutate.measured_module("/ci/repo/lib/calc.py") == "calc.py"
+    assert mutate.measured_module("/ci/repo/lib/test_calc.py") is None
+    assert mutate.measured_module("/ci/repo/other/calc.py") is None
+    # a module's reaching test files, from the test map's contexts
+    files, _ = mutate.module_map({1: ["", "test_calc.py::test_double|call"], 2: ["notes.py"]})
+    assert files == ["test_calc.py"]
+
+
+def test_a_flat_layouts_package_may_be_a_folder_with_its_tests_in_a_folder_of_their_own(flat):
+    text = FLAT_CONFIG.replace('package = "calc"', 'package = "deep"').replace('tests = "."\n', "")
+    write(flat / "deep.toml", text)
+    write(flat / "lib" / "deep" / "__init__.py", "")
+    write(flat / "lib" / "deep" / "sums" / "add.py", "def add(a, b):\n    return a + b\n")
+    write(flat / "lib" / "tests" / "test_add.py", "from deep.sums.add import add\n")
+    commit(flat)
+    mutate.setup(flat / "deep.toml")
+    assert mutate.project_modules() == {"deep/sums/add.py": 2}
+    assert mutate.source_paths(mutate.PROJECT) == ["deep"]
+    assert mutate.test_paths(mutate.PROJECT) == ["tests", "cases.json"]
+    assert mutate.tests_for(["deep/sums/"], []) == ["tests/test_add.py"]
+    assert mutate.area_of("deep/sums/add.py") == "sums"
+    assert sorted(mutate.head_blobs()) == ["deep/__init__.py", "deep/sums/add.py"]
+    assert mutate.measured_module("/ci/repo/lib/deep/sums/add.py") == "deep/sums/add.py"
+    assert mutate.is_test_file("tests/test_add.py") and not mutate.is_test_file("test_add.py")
+
+
+@pytest.mark.parametrize(
+    ("line", "said"),
+    [
+        ('layout = "lib"\n', r"config\.layout: \"lib\" does not match"),
+        ('tests = "../tests"\n', r"config\.tests: a folder in the project folder"),
+        ('also_copy = ["/etc/passwd"]\n', r"config\.also_copy\[0\]: a path in the project folder"),
+        ('also_copy = ["data", "data"]\n', r"config\.also_copy: has the same item twice"),
+    ],
+)
+def test_a_layout_or_a_path_outside_the_project_folder_is_refused(proj, line, said):
+    write(proj / "bad.toml", line + CONFIG)
+    with pytest.raises(mutate.Refused, match=said):
+        mutate.setup(proj / "bad.toml")
+
+
+def test_a_run_of_a_flat_project_goes_by_its_layout_from_the_tree_to_its_record(
+    flat, stand_ins, tmp_path, monkeypatch, capsys
+):
+    """`run` on a flat project: mutmut's settings name the package, the test files and what they
+    read; the tree's pyproject.toml is made, the project having none; the tests are collected and
+    run with mutants/ itself ahead on the path; and the outcomes, the export, the record and
+    `stale` all name the module by its path from the project folder."""
+    tool(tmp_path / "stand-ins" / "flat-mutmut", FLAT_MUTMUT)
+    monkeypatch.setenv("FAKE_MUTMUT", str(tmp_path / "stand-ins" / "flat-mutmut"))
+    assert not (flat / "lib" / "pyproject.toml").exists()
+    got = mutate.main(["run", "calc.py", "--workers", "2"])
+    out = capsys.readouterr().out
+    assert got == 0, out
+    assert out.startswith("mutating calc.py\nwith 1 test files: test_calc.py\n")
+    assert mutate.RUN_DIR == mutate.TREE / "lib"
+    settings = tomllib.loads((mutate.RUN_DIR / "pyproject.toml").read_text())["tool"]["mutmut"]
+    assert settings["source_paths"] == ["calc.py"] and settings["only_mutate"] == ["calc.py"]
+    assert settings["pytest_add_cli_args_test_selection"] == ["test_calc.py"]
+    assert settings["also_copy"] == ["conftest.py", "test_calc.py", "cases.json"]
+    assert not (flat / "lib" / "pyproject.toml").exists(), "made in the run's tree alone"
+    held = sorted(p.name for p in mutate.MUTANTS.iterdir() if p.name != "__pycache__")
+    assert held == ["calc.py", "calc.py.meta", "cases.json", "conftest.py", "test_calc.py"]
+    # collected before mutmut in mutants/, its code ahead on the path
+    log = stand_ins.read_text()
+    assert f"{os.pathsep}{mutate.MUTANTS} MUTANT_UNDER_TEST=stats\n" in log
+    assert "--collect-only -q --rootdir=. --tb=native test_calc.py " in log
+    by_file, _, survivors = mutate.outcomes(mutate.mutants_src())
+    assert {f: dict(c) for f, c in by_file.items()} == {"calc.py": {"killed": 1, "survived": 1}}
+    assert survivors == ["calc.x_double__mutmut_2"]
+    assert "  calc.py " in out and "1 survivors" in out
+    # one change by hand, the changed code ahead of the checkout's
+    assert mutate.main(["check", survivors[0], "test_calc.py"]) == 0
+    assert "not caught" in capsys.readouterr().out
+    assert stand_ins.read_text().splitlines()[-1].endswith(
+        f"PYTHONPATH={mutate.MUTANTS} MUTANT_UNDER_TEST={survivors[0]}")  # fmt: skip
+    # kept, recorded, and current
+    kept = mutate.SCRATCH / "kept"
+    assert mutate.main(["export", str(kept), "--name", "calc-1", "--area", "calc",
+                        "--modules", "calc.py"]) == 0  # fmt: skip
+    assert (kept / "src" / "calc.py.meta").exists()
+    assert sorted(mutate.outcomes_of([kept])[0]) == ["calc.py"]
+    assert mutate.main(["record", "baseline-calc", "--first"]) == 0
+    record = json.loads((flat / "records" / "baseline-calc.json").read_text())
+    named = git(flat, "hash-object", "lib/calc.py").stdout.strip()
+    assert record["modules"] == ["calc.py"] and record["first_content"] == {"calc.py": named}
+    capsys.readouterr()
+    assert mutate.main(["stale"]) == 0
+    assert capsys.readouterr().out == "every module is as its run mutated it\n"
+    write(flat / "lib" / "calc.py", CALC + "\n\ndef triple(n):\n    return n * 3\n")
+    assert mutate.main(["stale"]) == 0
+    assert capsys.readouterr().out == "baseline-calc: changed since its first run: calc.py\n"
+    # a run tests what is committed: the module, its tests and what they read
+    assert mutate.main(["run", "calc.py"]) == 2
+    assert " M lib/calc.py" in capsys.readouterr().err
+    git(flat, "checkout", "--", "lib/calc.py")
+    write(flat / "lib" / "cases.json", "[[1, 2]]\n")
+    assert mutate.main(["run", "calc.py"]) == 2
+    assert " M lib/cases.json" in capsys.readouterr().err

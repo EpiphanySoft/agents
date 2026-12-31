@@ -23,13 +23,32 @@
     },
     "project": {
       "type": "string",
-      "description": "The folder holding the Python project: src/<package>/, tests/ (pytest's test_*.py files), pyproject.toml and its lock, below the root. mutmut runs there, in the run's tree, and makes its mutants/ there.",
+      "description": "The folder holding the Python project: its package (see layout), its tests (see tests), and its pyproject.toml and lock where it has them, below the root. mutmut runs there, in the run's tree, and makes its mutants/ there; a run writes mutmut's settings into the tree's pyproject.toml, which it makes where the project has none.",
       "minLength": 1
+    },
+    "layout": {
+      "type": "string",
+      "pattern": "^(src|flat)$",
+      "description": "Optional, \"src\" when left out: where the package is in the project folder. \"src\": under src/, as src/<package>/. \"flat\": in the project folder itself, as <package>/ or as one module, <package>.py. A module is named by its path from there (pkg/money.py, or money.py), in commands, records and the test map alike. No other place works: mutmut names a change by its module's path from the folder it runs in, less a leading src/, and the tests must import the module by that name."
     },
     "package": {
       "type": "string",
       "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
-      "description": "The package under src/ that runs are made of: a module is a path under src/, such as pkg/money.py."
+      "description": "The package that runs are made of: src/<package>/, or in a flat layout <package>/ or <package>.py in the project folder. A module is a path from src/ (from the project folder, in a flat layout), such as pkg/money.py."
+    },
+    "tests": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional, \"tests\" when left out: the folder of pytest's test_*.py files, from the project folder; \".\" for the project folder itself, where the tests sit beside the code. A test file is named by its path from the project folder (tests/test_x.py, or test_x.py)."
+    },
+    "also_copy": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true,
+      "description": "Optional: what else the tests read, as paths from the project folder (a data file, a folder), copied into mutants/ beside the code and the tests. A run refuses changes to them not committed, as it does for its tests."
     },
     "scratch": {
       "type": "string",
@@ -58,7 +77,7 @@
         "minLength": 1
       },
       "uniqueItems": true,
-      "description": "Optional: globs (fnmatch, from src/) of the modules never mutated, such as the project's own dev tools or generated code."
+      "description": "Optional: globs (fnmatch) of the modules never mutated, by their names (paths from src/, or from the project folder in a flat layout), such as the project's own dev tools or generated code."
     },
     "slow": {
       "type": "string",
@@ -71,7 +90,7 @@
         "type": "string",
         "minLength": 1
       },
-      "description": "Optional: the tests unfit for a mutation run, each with why: a test file (tests/test_x.py), never a run's test, or one test by its node id (tests/test_x.py::test_y), deselected."
+      "description": "Optional: the tests unfit for a mutation run, each with why: a test file by its path from the project folder (tests/test_x.py), never a run's test, or one test by its node id (tests/test_x.py::test_y), deselected."
     },
     "install": {
       "type": "array",
@@ -143,7 +162,7 @@
         "of": {
           "type": "string",
           "pattern": "^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*$",
-          "description": "A function, as module:name, importable by the Python that runs the script, given a module's repository path (project/src/pkg/x.py) and returning its area or None. Without it, a module's area is its first folder under the package."
+          "description": "A function, as module:name, importable by the Python that runs the script, given a module's repository path (project/src/pkg/x.py; project/pkg/x.py in a flat layout) and returning its area or None. Without it, a module's area is its first folder under the package."
         },
         "default": {
           "type": "string",

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Mutation runs with mutmut, for a Python project laid out as src/<package>/ and tests/, from its
-config (mutation-config.schema.json beside this script; SKILL.md, *Scripts*):
+"""Mutation runs with mutmut, for a Python project laid out as src/<package>/ and tests/, or
+flat (the package in the project folder itself), from its config (mutation-config.schema.json
+beside this script; SKILL.md, *Scripts*):
 
     mutate.py [--config mutation.toml] run <module>... [--tests FILE...] [--workers N]
                                            [--only NAME...] [--only-file FILE] [--map MAP]
@@ -17,7 +18,8 @@ config (mutation-config.schema.json beside this script; SKILL.md, *Scripts*):
 worktree of HEAD in <scratch>/mutate/tree made afresh with its submodules (on CI, where the
 config's `in_place_env` is set, the runner's checkout itself), and it refuses changes not
 committed to what it would test. It makes the tree ready (`install`), writes mutmut's settings,
-and runs it over the modules named (paths under src/, such as pkg/money.py or pkg/loans/), with
+and runs it over the modules named (paths under src/, such as pkg/money.py or pkg/loans/; in a
+flat layout, from the project folder), with
 the test files that import them, those the test map says reach them, and any named, never the
 slow ones (`slow`) nor those unfit for a run (`unfit`). Before mutmut, it collects them in
 mutants/ as mutmut's stats do: a file that fails there and collects on the checkout's tree is
@@ -177,6 +179,11 @@ BASELINE = Path(".")
 IN_PLACE = False
 UNREACHED = DROPPED = ERRORS = FAILED = STATE = Path(".")
 PROJECT_REL = PACKAGE = ""
+# The layout (`layout`): where the package is in the project folder, "src" (under it) or "" (the
+# project folder itself, a flat layout); the tests' folder there, "" for the project folder
+# itself; and what else the tests read, copied beside them into mutants/.
+SOURCE_DIR, TESTS_DIR = "src", "tests"
+ALSO_COPY: list[str] = []
 REPO: str | None = None
 WORKFLOW = "mutate.yml"
 EXCLUDE: list[str] = []
@@ -261,7 +268,7 @@ def setup(path: Path | str) -> None:
     """The config read, checked against the schema, and set as this module's values."""
     global CONFIG, COMMAND, ROOT, PROJECT, SCRATCH, WORK, TREE, RUN_DIR, MUTANTS, RECORDS
     global TESTMAP, BASELINE, IN_PLACE, UNREACHED, DROPPED, ERRORS, FAILED, STATE, PROJECT_REL
-    global PACKAGE
+    global PACKAGE, SOURCE_DIR, TESTS_DIR, ALSO_COPY
     global REPO, WORKFLOW, EXCLUDE, SLOW, UNFIT, INSTALL, TESTRUN_ARGS, LIMIT_GB, WORKER_GB
     global CHANGE_MINUTES, UNREAD
     global AREA_HOOK, DEFAULT_AREA, AREA_PREFIX, AREA_GLOBS, SIZE, PARALLEL, LEAST_PER_JOB
@@ -278,12 +285,21 @@ def setup(path: Path | str) -> None:
     project = Path(cfg["project"])
     if project.is_absolute() or ".." in project.parts or project == Path("."):
         raise Refused("config.project: a folder below the root, not the root or above it")
+    tests = Path(cfg.get("tests", "tests"))
+    if tests.is_absolute() or ".." in tests.parts:
+        raise Refused("config.tests: a folder in the project folder, or \".\" for that folder")
+    for i, also in enumerate(cfg.get("also_copy", [])):
+        if Path(also).is_absolute() or ".." in Path(also).parts or Path(also) == Path("."):
+            raise Refused(f"config.also_copy[{i}]: a path in the project folder")
     CONFIG = path
     COMMAND = cfg.get("command", "mutate.py")
     ROOT = (path.parent / cfg.get("root", ".")).resolve()
     PROJECT_REL = project.as_posix()
     PROJECT = ROOT / project
     PACKAGE = cfg["package"]
+    SOURCE_DIR = "" if cfg.get("layout", "src") == "flat" else "src"
+    TESTS_DIR = "" if tests == Path(".") else tests.as_posix()
+    ALSO_COPY = [Path(x).as_posix() for x in cfg.get("also_copy", [])]
     SCRATCH = ROOT / cfg["scratch"]
     WORK = SCRATCH / "mutate"
     # mutmut changes the code it tests, so a run works in a tree of its own: on CI, the runner's
@@ -340,6 +356,74 @@ def with_plugins(env: dict) -> dict:
     return {**env, "PYTHONPATH": os.pathsep.join(path)}
 
 
+# ---- the layout --------------------------------------------------------------------------------
+# Where the package and the tests sit in the project folder (the config's `layout`, `tests` and
+# `also_copy`). mutmut names a change by its module's path from the folder it runs in, less a
+# leading src/ and nothing else, and a change takes effect only where that name is the module's
+# own as the tests import it. So the code is under src/, or in the project folder itself (a flat
+# layout), and nowhere else. A module is named by its path from there (pkg/money.py), which is
+# what the records, the test map and the areas go by in either layout.
+
+
+def src_path(module: str) -> str:
+    """A module's path from the project folder: src/pkg/x.py, or pkg/x.py in a flat layout."""
+    return f"{SOURCE_DIR}/{module}" if SOURCE_DIR else module
+
+
+def module_of(path: str) -> str:
+    """The module at a path from the project folder: `src_path`, back."""
+    return path.removeprefix(f"{SOURCE_DIR}/") if SOURCE_DIR else path
+
+
+def repo_path(module: str) -> str:
+    """A module's path from the repository's root."""
+    return f"{PROJECT_REL}/{src_path(module)}"
+
+
+def package_path(project: Path | None = None) -> str:
+    """The package's path from the project folder: src/<package>; in a flat layout <package>,
+    a folder, or <package>.py, one module, whichever `project` (the checkout's, unless given)
+    holds."""
+    if SOURCE_DIR:
+        return f"{SOURCE_DIR}/{PACKAGE}"
+    return PACKAGE if ((project or PROJECT) / PACKAGE).is_dir() else f"{PACKAGE}.py"
+
+
+def source_paths(project: Path) -> list[str]:
+    """What mutmut takes as the code in `project` (its `source_paths`), and copies into mutants/:
+    src, or in a flat layout the package alone, never the project folder whole, which holds its
+    mutants/ and its environment too."""
+    return [SOURCE_DIR] if SOURCE_DIR else [package_path(project)]
+
+
+def test_paths(project: Path) -> list[str]:
+    """What is copied into mutants/ beside the code, for the tests: their folder, or, where they
+    sit in the project folder itself, each test file and conftest.py there; then the config's
+    `also_copy`."""
+    tests = [TESTS_DIR] if TESTS_DIR else sorted(
+        f.name for f in project.glob("*.py") if is_test_file(f.name) or f.name == "conftest.py")  # fmt: skip
+    return [*tests, *(x for x in ALSO_COPY if x not in tests)]
+
+
+def test_name(file: str | Path) -> str:
+    """A test file as a run names it, by its path from the project folder: tests/test_x.py."""
+    return f"{TESTS_DIR}/{Path(file).name}" if TESTS_DIR else Path(file).name
+
+
+def is_test_file(name: str) -> bool:
+    """Whether a path from the project folder is in the tests' folder (in the project folder
+    itself, a test_*.py file there)."""
+    if TESTS_DIR:
+        return name.startswith(f"{TESTS_DIR}/")
+    return "/" not in name and name.startswith("test_")
+
+
+def mutants_src() -> Path:
+    """Where the last run's mutants/ holds the code, and mutmut's .meta file beside each
+    module."""
+    return MUTANTS / SOURCE_DIR
+
+
 # ---- the tests a run uses ----------------------------------------------------------------------
 
 
@@ -358,8 +442,8 @@ def fast_tests() -> list[Path]:
     """The test files a mutation run may use: not the slow ones, nor those unfit for it."""
     return [
         f
-        for f in sorted((PROJECT / "tests").glob("test_*.py"))
-        if not (SLOW and SLOW.search(f.stem)) and f"tests/{f.name}" not in UNFIT
+        for f in sorted((PROJECT / TESTS_DIR).glob("test_*.py"))
+        if not (SLOW and SLOW.search(f.stem)) and test_name(f) not in UNFIT
     ]
 
 
@@ -387,11 +471,11 @@ def tests_for(
     reach = mapped(modules, testmap or {})
     found = []
     for f in fast_tests():
-        name = f"tests/{f.name}"
+        name = test_name(f)
         if name in reach or any(p.search(f.read_text()) for p in pats):
             found.append(name)
     for x in extra:
-        name = f"tests/{Path(x).name}"
+        name = test_name(x)
         if name not in found:
             found.append(name)
     return found
@@ -423,8 +507,10 @@ def refuse_dirty(paths: list[str]) -> None:
 
 
 def under_test(modules: list[str], tests: list[str]) -> list[str]:
-    """The paths, from the root, of the modules and test files a run tests."""
-    return [f"{PROJECT_REL}/src/{m}" for m in modules] + [f"{PROJECT_REL}/{t}" for t in tests]
+    """The paths, from the root, of the modules and test files a run tests, with what else its
+    tests read (the config's `also_copy`)."""
+    read = [*tests, *ALSO_COPY] if tests else []
+    return [repo_path(m) for m in modules] + [f"{PROJECT_REL}/{t}" for t in read]
 
 
 def gitlinks(commit: str) -> list[tuple[str, str]]:
@@ -490,17 +576,18 @@ def without_mutmut(text: str) -> str:
 
 
 def configure(modules: list[str], tests: list[str], deselect: list[str] | None = None) -> None:
-    """mutmut's settings in the tree's pyproject.toml: the modules, the tests, `PYTEST_ARGS` and
-    the tests deselected. They replace any written before, so a tree is configured again after
-    a drop or on a rerun."""
+    """mutmut's settings in the tree's pyproject.toml (made where the project has none): the
+    code, the modules, the tests, `PYTEST_ARGS` and the tests deselected. They replace any
+    written before, so a tree is configured again after a drop or on a rerun."""
     only = []
     for m in modules:
-        path = f"src/{m}"
+        path = src_path(m)
         only.append(path.rstrip("/") + "/*" if (RUN_DIR / path).is_dir() else path)
-    text = without_mutmut((RUN_DIR / "pyproject.toml").read_text())
+    pyproject = RUN_DIR / "pyproject.toml"
+    text = without_mutmut(pyproject.read_text()) if pyproject.exists() else ""
     text += (
         "\n[tool.mutmut]\n"
-        'source_paths = ["src"]\n'
+        f"source_paths = {json.dumps(source_paths(RUN_DIR))}\n"
         f"only_mutate = {json.dumps(only)}\n"
         f"pytest_add_cli_args_test_selection = {json.dumps(tests)}\n"
         f"pytest_add_cli_args = {json.dumps(pytest_args(deselect or []))}\n"
@@ -508,9 +595,9 @@ def configure(modules: list[str], tests: list[str], deselect: list[str] | None =
         # mode the stats ran in the process the workers fork from, and they inherited what the
         # tests left there (a thread pool, its thread gone in the fork).
         'process_isolation = "forkserver"\n'
-        'also_copy = ["tests"]\n'
+        f"also_copy = {json.dumps(test_paths(RUN_DIR))}\n"
     )
-    (RUN_DIR / "pyproject.toml").write_text(text)
+    pyproject.write_text(text)
 
 
 def lay_out_mutants(modules: list[str]) -> None:
@@ -521,11 +608,12 @@ def lay_out_mutants(modules: list[str]) -> None:
         shown({}, generate=True)
         return
     shutil.rmtree(MUTANTS, ignore_errors=True)
-    for name in ("src", "tests"):
-        skip = shutil.ignore_patterns("__pycache__")
-        shutil.copytree(RUN_DIR / name, MUTANTS / name, ignore=skip)
-    for name in ("pyproject.toml", "uv.lock"):
-        if (RUN_DIR / name).exists():
+    skip = shutil.ignore_patterns("__pycache__")
+    for name in (*source_paths(RUN_DIR), *test_paths(RUN_DIR), "pyproject.toml", "uv.lock"):
+        if (RUN_DIR / name).is_dir():
+            shutil.copytree(RUN_DIR / name, MUTANTS / name, ignore=skip, dirs_exist_ok=True)
+        elif (RUN_DIR / name).exists():
+            (MUTANTS / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(RUN_DIR / name, MUTANTS / name)
 
 
@@ -534,7 +622,7 @@ def mutants_env(mode: str = "stats") -> dict[str, str]:
     mutmut's mode (its stats, "stats"; its clean run, ""), without the checkout's environment."""
     env = {k: v for k, v in os.environ.items() if k != "VIRTUAL_ENV"}
     env = {**env, "MUTANT_UNDER_TEST": mode, "PY_IGNORE_IMPORTMISMATCH": "1",
-           "PYTHONPATH": str(MUTANTS / "src")}  # fmt: skip
+           "PYTHONPATH": str(mutants_src())}  # fmt: skip
     return with_plugins(env)
 
 
@@ -610,12 +698,16 @@ def failing_on_tree(tests: list[str]) -> dict[str, str]:
 RAISED = re.compile(r"^[A-Za-z_][\w.]*(Error|Exception|Exit|Failed|Interrupt)\b")
 
 
+# A traceback's line in a test file: one in a tests folder, or a test file by its name.
+OWN_FILE = re.compile(r'/tests/|/test_[^/"]*\.py"')
+
+
 def short(error: str) -> str:
     """An error in brief: the test file's own last line in its traceback, and the exception
     (not what pytest prints after it, such as what it truncated), the code and the exception
     held to a line's length; the file's line whole, since it names the test."""
     lines = [x.strip() for x in error.strip().splitlines() if x.strip()]
-    own = [i for i, x in enumerate(lines) if x.startswith('File "') and "/tests/" in x]
+    own = [i for i, x in enumerate(lines) if x.startswith('File "') and OWN_FILE.search(x)]
     kept = lines[own[-1] : own[-1] + 2] if own else []
     raised = [x for x in lines if RAISED.match(x)] or lines[-1:]
     kept += [x for x in raised[-1:] if x not in kept]
@@ -676,7 +768,7 @@ def preflight(args) -> int:
     """The tree made as a run makes it, and every test file a job may use collected in its
     mutants/ as mutmut's stats collect them: each that fails named, with why, before any job
     runs."""
-    tests = [f"tests/{f.name}" for f in fast_tests()]
+    tests = [test_name(f) for f in fast_tests()]
     refuse_dirty(under_test(args.modules, tests))
     began = time.monotonic()
     make_tree()
@@ -976,7 +1068,7 @@ def run(args) -> int:
     testmap = json.loads(Path(args.map).read_text()) if args.map else None
     tests = tests_for(args.modules, args.tests or [], testmap)
     print(f"mutating {', '.join(args.modules)}")
-    print(f"with {len(tests)} test files: {', '.join(t.removeprefix('tests/') for t in tests)}")
+    print(f"with {len(tests)} test files: {', '.join(Path(t).name for t in tests)}")
     UNREACHED.unlink(missing_ok=True)
     DROPPED.unlink(missing_ok=True)
     ERRORS.unlink(missing_ok=True)
@@ -1005,7 +1097,7 @@ def run(args) -> int:
     summary(None)
     # Any change whose test run couldn't start: the run ends failed, and names each, rather than
     # end as a run whose changes were all tried.
-    lost = unstarted(codes(MUTANTS / "src"))
+    lost = unstarted(codes(mutants_src()))
     if lost and not stopped:
         print(unstarted_report(lost, why_unstarted(next(iter(lost)))))
         return UNSTARTED_EXIT
@@ -1043,7 +1135,7 @@ def set_aside(names: list[str]) -> list[str]:
     """Each change named given the exit code `CRASHED` where mutmut keeps its outcome (its
     .meta), as mutmut writes one, so a resume passes it by: those it set, still without one."""
     wanted, done = set(names), []
-    for meta in sorted((MUTANTS / "src").rglob("*.meta")):
+    for meta in sorted(mutants_src().rglob("*.meta")):
         data = json.loads(meta.read_text())
         keys = data["exit_code_by_key"]
         these = [n for n in keys if n in wanted and keys[n] is None]
@@ -1060,7 +1152,7 @@ def unrun(args) -> list[str]:
     picked = chosen(args)
     return [
         n
-        for keys in codes(MUTANTS / "src").values()
+        for keys in codes(mutants_src()).values()
         for n, c in keys.items()
         if c is None and (not picked or any(n == p or fnmatch.fnmatch(n, p) for p in picked))
     ]
@@ -1135,7 +1227,7 @@ def stats(args) -> int:
     and the part's tests, the tests that fail in mutants/ alone dropped as a run drops them;
     kept in `--out` as part-<k>.json, with its commit and drops in part-<k>.meta.json."""
     k, n = part_of(args.part)
-    files = [f"tests/{f.name}" for f in fast_tests()]
+    files = [test_name(f) for f in fast_tests()]
     # The project's own split by test (its CI's parts), or every n-th test file.
     tests = files if PART_ENV else files[k - 1 :: n]
     modules = list(project_modules())
@@ -1382,7 +1474,7 @@ def why_unstarted(function: str) -> str:
 
 def summary(_args) -> int:
     """The outcomes by file and the survivors by function, and each survivor's change."""
-    by_file, by_fn, survivors = outcomes(MUTANTS / "src")
+    by_file, by_fn, survivors = outcomes(mutants_src())
     if not by_file:
         print("no run yet")
         return 1
@@ -1394,9 +1486,9 @@ def summary(_args) -> int:
     for fn, c in sorted(by_fn.items(), key=lambda x: -x[1]["survived"]):
         if c["survived"]:
             print(f"  {c['survived']:4} of {sum(c.values()):4}  {fn.removeprefix(PACKAGE + '.')}")
-    write_survivors(WORK / "survivors.txt", survivors, src_of(MUTANTS / "src"))
+    write_survivors(WORK / "survivors.txt", survivors, src_of(mutants_src()))
     print(f"\n{len(survivors)} survivors; each change in {WORK / 'survivors.txt'}")
-    if crashed := crashed_in(codes(MUTANTS / "src")):
+    if crashed := crashed_in(codes(mutants_src())):
         print(f"\n{len(crashed)} crashed (mutmut's fork server died while they ran):")
         print("".join(f"  {n}\n" for n in crashed), end="")
     return 0
@@ -1404,7 +1496,7 @@ def summary(_args) -> int:
 
 def src_of(src: Path) -> dict[str, str]:
     """Each change's file, as mutmut names it from the tree (src/pkg/x.py), by its .meta."""
-    return {n: f"src/{rel}" for rel, keys in codes(src).items() for n in keys}
+    return {n: src_path(rel) for rel, keys in codes(src).items() for n in keys}
 
 
 def shown(names: dict[str, str], generate: bool = False) -> dict[str, str]:
@@ -1458,8 +1550,8 @@ def blob(path: Path) -> str:
 
 def ran(module: str) -> Path:
     """A module as the last run mutated it: the run's tree's, or the checkout's without one."""
-    there = RUN_DIR / "src" / module
-    return there if there.exists() else PROJECT / "src" / module
+    there = RUN_DIR / src_path(module)
+    return there if there.exists() else PROJECT / src_path(module)
 
 
 # A drop as a run writes it in dropped.txt (`said_dropped`), and the entry it suggests: in this
@@ -1545,7 +1637,7 @@ def blob_at(repo: str, commit: str, rel: str) -> str:
     """A module's content (its git blob id) at a run's commit, fetched from the run's repository
     when the checkout lacks it."""
     git = shutil.which("git") or "git"
-    spec = [git, "rev-parse", f"{commit}:{PROJECT_REL}/src/{rel}"]
+    spec = [git, "rev-parse", f"{commit}:{repo_path(rel)}"]
     r = subprocess.run(spec, cwd=ROOT, capture_output=True, text=True)  # noqa: S603
     if r.returncode:
         fetch = [git, "fetch", "--no-tags", "-q", f"https://github.com/{repo}", commit]
@@ -1611,10 +1703,10 @@ def record(args) -> int:
         crashed = crashed_in(merged([Path(d) for d in args.from_]))
         lost = unstarted(merged([Path(d) for d in args.from_]))
     else:
-        by_file, _, _ = outcomes(MUTANTS / "src")
+        by_file, _, _ = outcomes(mutants_src())
         dropped = drops_in(DROPPED, None, "local")
-        crashed = crashed_in(codes(MUTANTS / "src"))
-        lost = unstarted(codes(MUTANTS / "src"))
+        crashed = crashed_in(codes(mutants_src()))
+        lost = unstarted(codes(mutants_src()))
     if not by_file:
         print("no run yet")
         return 1
@@ -1657,8 +1749,9 @@ def project_modules() -> dict[str, int]:
     """Each module a mutation run covers, with its code lines: not those the config excludes,
     nor a file without code."""
     out = {}
-    for p in sorted((PROJECT / "src" / PACKAGE).rglob("*.py")):
-        rel = p.relative_to(PROJECT / "src").as_posix()
+    package = PROJECT / package_path()
+    for p in sorted(package.rglob("*.py")) if package.is_dir() else [package] * package.exists():
+        rel = module_of(p.relative_to(PROJECT).as_posix())
         if any(fnmatch.fnmatch(rel, x) for x in EXCLUDE):
             continue
         if n := code_lines(p):
@@ -1669,12 +1762,12 @@ def project_modules() -> dict[str, int]:
 def head_blobs() -> dict[str, str]:
     """Each module's content at HEAD, as git names it: pkg/x.py → its blob id."""
     cmd = [shutil.which("git") or "git", "ls-tree", "-r", "HEAD", "--",
-           f"{PROJECT_REL}/src/{PACKAGE}"]  # fmt: skip
+           f"{PROJECT_REL}/{package_path()}"]  # fmt: skip
     r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=True)  # noqa: S603
     out = {}
     for line in r.stdout.splitlines():
         meta, path = line.split("\t", 1)
-        out[path.removeprefix(f"{PROJECT_REL}/src/")] = meta.split()[2]
+        out[module_of(path.removeprefix(f"{PROJECT_REL}/"))] = meta.split()[2]
     return out
 
 
@@ -1702,7 +1795,7 @@ def area_of(module: str) -> str:
     the default area."""
     hook = _area_function()
     if hook:
-        return hook(f"{PROJECT_REL}/src/{module}") or DEFAULT_AREA
+        return hook(repo_path(module)) or DEFAULT_AREA
     parts = module.split("/")
     return parts[1] if len(parts) > 2 else DEFAULT_AREA
 
@@ -1749,8 +1842,8 @@ def changes_of(modules: list[str]) -> dict[str, list[str]]:
     make_tree()
     configure(modules, [])
     shown({}, generate=True)
-    # The .meta files sit beside mutants/' own src: `src/pkg/x.py`.
-    return {rel.removeprefix("src/"): list(keys) for rel, keys in codes(MUTANTS).items()}
+    # The .meta files sit beside mutants/' own code: `src/pkg/x.py`.
+    return {module_of(rel): list(keys) for rel, keys in codes(MUTANTS).items()}
 
 
 def split_jobs(
@@ -1781,7 +1874,7 @@ def split_jobs(
 def added_lines(base: str, module: str) -> set[str]:
     """The lines the module has gained since `base`, stripped: what a change must sit on."""
     d = subprocess.run(  # noqa: S603 - our own command
-        ["git", "diff", "-U0", base, "--", f"{PROJECT_REL}/src/{module}"],  # noqa: S607
+        ["git", "diff", "-U0", base, "--", repo_path(module)],  # noqa: S607
         cwd=ROOT, capture_output=True, text=True, check=True,
     ).stdout  # fmt: skip
     return {x[1:].strip() for x in d.splitlines() if x.startswith("+") and not x.startswith("+++")}
@@ -1802,20 +1895,20 @@ def changed_jobs(base: str) -> tuple[list[dict], dict[str, list[str]]]:
     tests alone, so a job's first full test run is short), each of about `CHANGED_PER_JOB`
     changes dealt out across its functions."""
     files = subprocess.run(  # noqa: S603 - our own command
-        ["git", "diff", "--name-only", base, "--", f"{PROJECT_REL}/src"],  # noqa: S607
+        ["git", "diff", "--name-only", base, "--", f"{PROJECT_REL}/{package_path()}"],  # noqa: S607
         cwd=ROOT, capture_output=True, text=True, check=True,
     ).stdout.split()  # fmt: skip
     modules = project_modules()
-    changed = [f.removeprefix(f"{PROJECT_REL}/src/") for f in files]
+    changed = [module_of(f.removeprefix(f"{PROJECT_REL}/")) for f in files]
     changed = [m for m in changed if m in modules]
     if not changed:
         return [], {}
-    named = {n: f"src/{m}" for m, these in changes_of(changed).items() for n in these}
+    named = {n: src_path(m) for m, these in changes_of(changed).items() for n in these}
     diffs = shown(named)
     added = {m: added_lines(base, m) for m in changed}
     by_area: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     for n, f in sorted(named.items()):
-        m = f.removeprefix("src/")
+        m = module_of(f)
         if on_added(diffs.get(n, ""), added.get(m, set())):
             by_area[area_of(m)][m].append(n)
     jobs: list[dict] = []
@@ -1894,7 +1987,7 @@ def testrun(_args) -> int:
     varies = TESTMAP / f"varies-{os.urandom(6).hex()}.txt"  # the parts' folders merge into one
     env = with_plugins({**os.environ, "COVERAGE_FILE": str(TESTMAP / ".coverage"),
                         "COVERAGE_CORE": "ctrace", "MUTATION_VARIES": str(varies)})  # fmt: skip
-    files = [f"tests/{f.name}" for f in fast_tests()]
+    files = [test_name(f) for f in fast_tests()]
     cmd = [sys.executable, "-m", "coverage", "run", "-m", "pytest", "-q", *TESTRUN_ARGS,
            "-p", "mutation_testmap", *files]  # fmt: skip
     # A failing test still maps what it reached; the project's checks are where tests must pass.
@@ -1918,7 +2011,7 @@ def module_map(by_line: dict[int, list[str]]) -> tuple[list[str], dict | None]:
         for context in contexts:
             test, bar, phase = context.rpartition("|")
             if not bar:  # a test file's context, or none (the import)
-                if context.startswith("tests/"):
+                if is_test_file(context):
                     files.add(context)
                 else:
                     shared.add(line)
@@ -1932,7 +2025,17 @@ def module_map(by_line: dict[int, list[str]]) -> tuple[list[str], dict | None]:
         if ran:
             lines[str(line)] = sorted(ran)
     kept = {"tests": list(tests), "lines": lines, "shared": sorted(shared)} if per_test else None
-    return sorted(f for f in files if f.startswith("tests/")), kept
+    return sorted(f for f in files if is_test_file(f)), kept
+
+
+def measured_module(file: str) -> str | None:
+    """The module a measured file is, wherever the checkout that ran it sat (a part's runner):
+    found by the package's place at the end of its path, src/<package>/..., or in a flat layout
+    <project folder>/<package>/... or <project folder>/<package>.py. None for any other file."""
+    inside = f"/{SOURCE_DIR or Path(PROJECT_REL).name}/{PACKAGE}"
+    if f"{inside}/" in file:
+        return f"{PACKAGE}/" + file.split(f"{inside}/", 1)[1]
+    return f"{PACKAGE}.py" if not SOURCE_DIR and file.endswith(f"{inside}.py") else None
 
 
 def testmap(_args) -> int:
@@ -1950,11 +2053,10 @@ def testmap(_args) -> int:
     folder = TESTMAP / LINES
     shutil.rmtree(folder, ignore_errors=True)
     known: set[str] = set()
-    inside = f"/src/{PACKAGE}/"
     for f in data.measured_files():
-        if inside not in f:
+        rel = measured_module(f)
+        if rel is None:
             continue
-        rel = f"{PACKAGE}/" + f.split(inside, 1)[1]
         out[rel], lines = module_map(data.contexts_by_lineno(f))
         if lines is not None:
             known.update(lines["tests"])
@@ -1973,15 +2075,16 @@ def testmap(_args) -> int:
 
 
 def export(args) -> int:
-    """The last run's outcomes (mutmut's .meta files), survivors, drops, crashed changes (in its
-    job.json) and log, in `dir`. A run stopped by the job's time limit is stopped here for good
-    first; what it finished is kept, since mutmut saves each outcome as it comes."""
+    """The last run's outcomes (mutmut's .meta files, each by its module's path under `dir`/src
+    whatever the layout), survivors, drops, crashed changes (in its job.json) and log, in `dir`.
+    A run stopped by the job's time limit is stopped here for good first; what it finished is
+    kept, since mutmut saves each outcome as it comes."""
     for pid in _mutmut_pids():
         with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGKILL)
     out = Path(args.dir)
     out.mkdir(parents=True, exist_ok=True)
-    src = MUTANTS / "src"
+    src = mutants_src()
     for meta in src.rglob("*.meta"):
         at = out / "src" / meta.relative_to(src)
         at.parent.mkdir(parents=True, exist_ok=True)
@@ -2483,7 +2586,7 @@ def lay_in_lines(args, tests: list[str], deselect: list[str]) -> None:
     said: Counter = Counter()
     module_lines.cache_clear()
     for name, rel in sorted(names.items()):
-        mapped = module_lines(folder, rel.removeprefix("src/"))
+        mapped = module_lines(folder, module_of(rel))
         text = (RUN_DIR / rel).read_text()
         keep = None if mapped is None else tests_by_lines(
             text, function_of(name), hunk(diffs.get(name, "")), mapped)  # fmt: skip
@@ -2532,7 +2635,7 @@ def remade(missing: dict[str, str], content: dict[str, str]) -> dict[str, list[s
     what the runs mutated is left out."""
     at_head = head_blobs()
     same = {f for f in set(missing.values()) if f in at_head and content.get(f) == at_head[f]}
-    asked = {n: f"src/{f}" for n, f in missing.items() if f in same}
+    asked = {n: src_path(f) for n, f in missing.items() if f in same}
     if not asked:
         return {}
     make_tree()
@@ -2834,7 +2937,7 @@ def baseline(args) -> int:
 
 def current(modules: list[str]) -> list[str]:
     """Each module's content in the checkout, as git names it."""
-    files = [str(PROJECT / "src" / m) for m in modules]
+    files = [str(PROJECT / src_path(m)) for m in modules]
     cmd = [shutil.which("git") or "git", "hash-object", "--", *files]
     out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout  # noqa: S603
     return out.split()
@@ -2873,10 +2976,10 @@ def check(args) -> int:
     the installed one. The test file is copied in from the checkout first, so a test just
     written can be tried before it is committed."""
     mutants = MUTANTS
-    test = f"tests/{Path(args.test).name}"
+    test = test_name(args.test)
     if (PROJECT / test).exists() and PROJECT / test != mutants / test:
         shutil.copy2(PROJECT / test, mutants / test)
-    env = {**os.environ, "PYTHONPATH": str(mutants / "src"), "MUTANT_UNDER_TEST": args.change}
+    env = {**os.environ, "PYTHONPATH": str(mutants_src()), "MUTANT_UNDER_TEST": args.change}
     env.pop("VIRTUAL_ENV", None)
     python = tree_python()
     flags = ["-q", "-p", "no:randomly", "-p", "no:xdist", "-p", "no:cacheprovider"]
@@ -2892,7 +2995,7 @@ def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog=COMMAND, description=__doc__.split("\n\n")[0])
     p.add_argument("--config", default=str(CONFIG), help="the project's config (TOML)")
     sub = p.add_subparsers(dest="what", required=True)
-    under = f"paths under {PROJECT_REL}/src"
+    under = f"paths under {PROJECT_REL}/{SOURCE_DIR}".rstrip("/")
     r = sub.add_parser("run", help="mutate modules and run the tests that reach them")
     r.add_argument("modules", nargs="+", help=under)
     r.add_argument("--tests", nargs="*", help="test files to add to those importing the modules")

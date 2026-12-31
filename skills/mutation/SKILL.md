@@ -312,7 +312,8 @@ done in the next round.
 ## Scripts
 
 `mutate.py`, in this folder, runs all of the above for a Python project tested with pytest and
-mutmut, laid out as `src/<package>/` and `tests/` beside its `pyproject.toml`. A project calls it
+mutmut, laid out as `src/<package>/` and `tests/` beside its `pyproject.toml`, or flat (below). A
+project calls it
 with its config, from where the skill sits (a submodule, say), under the Python of the project's
 own environment (so `coverage` and the project's own code import):
 
@@ -327,6 +328,19 @@ Its commands: `run <module>...` (with `--tests`, `--workers`, `--only`, `--only-
 each does.
 Exit status: 0 done; 1 a run stopped or a check failed; 2 a bad config or arguments, or changes
 not committed to what a run would test; 4 a run with changes whose test runs couldn't start.
+
+**The layout.** By default the package is under `src/` and the tests in `tests/`, in the project
+folder. The config's `layout = "flat"` puts the package in the project folder itself, as
+`<package>/` or as one module, `<package>.py`; `tests` names the tests' folder there, `"."` for
+tests that sit beside the code; and `also_copy` lists what else the tests read (a data file, a
+folder), copied into `mutants/` with them. A project with no `pyproject.toml` gets one in the
+run's tree, for mutmut's settings. A module is named by its path from `src/`, or from the project
+folder in a flat layout (`pkg/money.py`, `money.py`), in commands, records and the test map
+alike; a job's export keeps its outcomes under `src/` either way. No third place works: mutmut
+names a change by its module's path from the folder it runs in, less a leading `src/`, and a
+change takes effect only where that is the name the tests import the module by. In a flat layout
+mutmut is given the package alone as its code, never the project folder, which holds `mutants/`
+and the tree's environment too.
 
 **Its tree.** A local run makes a git worktree of HEAD in the scratch folder, afresh each run, each
 submodule a worktree of the checkout's own at the commit HEAD pins (no fetch), and runs the
@@ -445,8 +459,8 @@ sharing the call's own locals keeps nothing past it), on a shared line, or whose
 **The config** is TOML, checked against `mutation-config.schema.json` (each field's meaning is
 there), and holds only what is the project's own:
 
-- where things are: the root, the project folder, the package, the scratch folder (git ignores
-    it), the records' folder;
+- where things are: the root, the project folder, its layout, the package, the tests' folder and
+    what else they read, the scratch folder (git ignores it), the records' folder;
 - which tests a run never uses: the slow ones (a pattern on file names) and the unfit list (test
     files or single tests by id, each with its reason), and the modules never mutated;
 - how its tree is made ready (`install`), and when a run works in place;
@@ -471,7 +485,8 @@ its `workers` when the plan names them, `--limit` the config's `ci.limit_gb`) un
 downloads.
 
 **Its tests**, `test_mutate.py` beside it, run with pytest alone, against a tiny project in a
-throwaway repository and stand-ins for mutmut, gh and the tree's install; where mutmut itself is
+throwaway repository (and a flat one beside it) and stand-ins for mutmut, gh and the tree's
+install; where mutmut itself is
 installed at the launcher's pinned version, one runs it, with and without the launcher, on a
 small project and compares every change's outcome.
 
