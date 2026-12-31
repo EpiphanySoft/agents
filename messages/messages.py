@@ -43,6 +43,11 @@ gives the text, `style` being what follows the type in the template (None when n
 template with a type that has no function fails when the table loads. Money computed by an app's
 own rules is such a type; the rounding above is for the plain numbers a message holds (2.5 hours).
 
+A typed value has one type and style in its template, wherever it is written (in every case of a
+plural or select): a screen that draws it its own way keys its style by the value's name, so a
+template that writes it two ways ({a, money} in one case, {a, money, whole} in another) fails when
+the table loads. A plain {a} beside them is text, not drawn by a style, and is fine.
+
 Tags are FormatJS's rich text (intl-messageformat), an extension, not ICU's own: a name between
 < and >, with no attributes, closed by </name>, around words, values and other tags. A template
 holds no markup, only these names: what a tag looks like or does (a link that opens a dialog, a
@@ -292,14 +297,28 @@ def _walk(nodes):
                 yield from _walk(sub)
 
 
+def _shape(name, kind, style):
+    """A typed argument as a template writes it: {a, money} or {a, money, whole}."""
+    return "{" + name + ", " + kind + ("" if style is None else ", " + style) + "}"
+
+
 def _checked(template, tags, types):
-    """The template's nodes, every tag in them one of `tags` and every type `number` or one of `types`."""
+    """The template's nodes, every tag in them one of `tags`, every type `number` or one of `types`,
+    and each typed value given one type and style wherever it is written: a screen keys a value's
+    style by its name, so a value written two ways would be drawn one of them wrongly."""
     nodes = parse(template)
+    typed = {}
     for node in _walk(nodes):
         if node[0] == "tag" and node[1] not in tags:
             raise MessageError(f"tag <{node[1]}> isn't one of the table's tags in {template!r}")
-        if node[0] == "typed" and node[2] != "number" and node[2] not in types:
-            raise MessageError(f"type {node[2]!r} has no function in {template!r} (number is built in)")
+        if node[0] == "typed":
+            _, name, kind, style, _ = node
+            if kind != "number" and kind not in types:
+                raise MessageError(f"type {kind!r} has no function in {template!r} (number is built in)")
+            first = typed.setdefault(name, (kind, style))
+            if first != (kind, style):
+                two = f"{_shape(name, *first)} and {_shape(name, kind, style)}"
+                raise MessageError(f"value {name!r} is drawn in two styles, {two}, in {template!r}")
     return nodes
 
 

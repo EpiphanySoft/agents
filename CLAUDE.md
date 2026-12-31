@@ -397,7 +397,10 @@ before an action, and the rest for every message.
     `rounding-mode-half-up`. An integer past 2^53 is given as a string of digits, since JavaScript
     can't hold it. A project's own types (`{d, date}`, `{a, money}`) are written by functions it
     gives the table, and a type with no function is an error when the table loads; money computed
-    by the app's own rules is such a type.
+    by the app's own rules is such a type. A typed value has one type and style in its template,
+    wherever it is written (in every case of a plural or select): a screen keys a value's style by
+    its name, so a template that draws one value in two styles (`{a, money}` in one case,
+    `{a, money, whole}` in another) is an error when the table loads, naming the code and the value.
 - **What a screen draws its own way comes in parts** (`format_parts`, beside `format`'s one text).
     A value is its own piece, a typed one carrying its type: an amount masked or colored by its
     sign, a name as a link. A tag
