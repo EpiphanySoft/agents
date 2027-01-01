@@ -373,15 +373,18 @@ before an action, and the rest for every message.
 - **Several questions are shown one per dialog, in a series**, so each can explain itself and none
     is skimmed. The first has Cancel and Next, on the right; a middle one has Back on the left and
     Cancel and Next on the right; the last has Confirm in Next's place, with Back on the left when
-    there was a question before it. A question alone has Cancel and Confirm.
+    there was a question before it. A question alone has Cancel and Confirm. Confirm may be the
+    action's own verb instead ("Remove", "Change Them"), which says what pressing it does.
 - **Each message has a stable code** (`name-required`, `name-too-long`), from which its words are
     made: code and tests tell problems (and questions) apart by the code, so the words can change,
     or be translated, without a test changing.
-- **A code's shape is `[<family>.]<subject>-<problem>`.** The subject is a noun phrase with its
-    modifiers first, so dropping words from the left generalizes it (`bitcoin-address-invalid` is
-    an `address-invalid`); a family is a dot namespace for a kind of message (`activity.`,
-    `alert.`, `question.`); the problem is a word from the project's own listed vocabulary
-    (`required`, `too-long`, `invalid`).
+- **A code's shape follows the kind of message**: a problem (an error, a refusal) is
+    `[<family>.]<subject>-<problem>`, the problem a word from the project's own listed vocabulary
+    (`required`, `too-long`, `invalid`); a question is `question.<subject>`; any other message (a
+    label, a log line, a notice) is `<family>.<subject>`, its family naming the kind (`log.`,
+    `label.`, `activity.`, `alert.`). In each, the subject is a noun phrase with its modifiers
+    first, so dropping words from the left generalizes it (`bitcoin-address-invalid` is an
+    `address-invalid`).
 - **One table of codes to templates** holds every message's words; a call site names a code and its
     values and never builds words. The templates are a subset of ICU MessageFormat (`{name}`,
     `{n, number}`, `{n, plural, one {…} other {…}}`, `{x, select, … other {…}}`) with FormatJS's

@@ -72,7 +72,9 @@ and green is `Merge is yours.`
 The same messages say how much of the stack the merge lines don't show, on the line after the
 decisions: `7 PRs to go (5 in progress, 2 in the queue)`. It counts this repository's PRs not yet
 open: *in progress*, a lane building its branch (or a branch prepared and waiting, such as a release's);
-*in the queue*, one planned and not started; the first number is their sum. An open PR isn't counted,
+*in the queue*, one planned and not started; the first number is their sum. The count is the PRs of
+the work this stack is running now, the lanes it was started with or added to; the repository's
+other open work (a sweep's schedule, open issues) is never counted. An open PR isn't counted,
 since its merge line follows, and neither is another repository's.
 
 - **Left out of the list:** questions about the PR process's own mechanics (which PR a change goes
