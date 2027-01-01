@@ -334,7 +334,8 @@ stay as they are spelled (an API's `ERROR_CANCELLED`, a product's own name).
 # Messages an app shows
 
 What a program shows its user follows these rules. The first ones are for a value that is wrong or
-an action that fails or is refused (an error, a refusal, a toast); the last covers every message.
+an action that fails or is refused (an error, a refusal, a toast), the next for a question asked
+before an action, and the rest for every message.
 
 - **Which form: can the screen point at the value to change?** When the fix is to change a value,
     the message is on that value's field, which is highlighted (a red border), in the field form
@@ -361,9 +362,29 @@ an action that fails or is refused (an error, a refusal, a toast); the last cove
     a filler such as "(try again later)" or "(contact an admin)" unless that is the remedy.
 - **What works, not what doesn't**: a limit's message names the limit ("must be less than 254
     characters"), never what the value is over.
-- **Each problem has a stable code** (`name-required`, `name-too-long`), from which its words are
-    made: code and tests tell problems apart by the code, so the words can change, or be translated,
-    without a test changing.
+- **The question form**, for a question an app asks before an action: a question is neither a
+    wrong value nor a failed action, so it takes neither form. It says what will change, then what
+    that means: "<what will change>? <what it means>": "Change 2024's filed figures? Its gains move
+    by $1,240.00". Its values come as parts, drawn as anywhere else (an amount masked or colored by
+    its sign), and its code is in the `question.` family.
+- **A question names its answers by code**, from a small set a project shares across its
+    questions, each answer one the program acts on. Cancelling is never an answer: it leaves the
+    action untaken, and every question offers it.
+- **Several questions are shown one per dialog, in a series**, so each can explain itself and none
+    is skimmed. The first has Cancel and Next, on the right; a middle one has Back on the left and
+    Cancel and Next on the right; the last has Confirm in Next's place, with Back on the left when
+    there was a question before it. A question alone has Cancel and Confirm. Confirm may be the
+    action's own verb instead ("Remove", "Change Them"), which says what pressing it does.
+- **Each message has a stable code** (`name-required`, `name-too-long`), from which its words are
+    made: code and tests tell problems (and questions) apart by the code, so the words can change,
+    or be translated, without a test changing.
+- **A code's shape follows the kind of message**: a problem (an error, a refusal) is
+    `[<family>.]<subject>-<problem>`, the problem a word from the project's own listed vocabulary
+    (`required`, `too-long`, `invalid`); a question is `question.<subject>`; any other message (a
+    label, a log line, a notice) is `<family>.<subject>`, its family naming the kind (`log.`,
+    `label.`, `activity.`, `alert.`). In each, the subject is a noun phrase with its modifiers
+    first, so dropping words from the left generalizes it (`bitcoin-address-invalid` is an
+    `address-invalid`).
 - **One table of codes to templates** holds every message's words; a call site names a code and its
     values and never builds words. The templates are a subset of ICU MessageFormat (`{name}`,
     `{n, number}`, `{n, plural, one {…} other {…}}`, `{x, select, … other {…}}`) with FormatJS's
@@ -379,7 +400,10 @@ an action that fails or is refused (an error, a refusal, a toast); the last cove
     `rounding-mode-half-up`. An integer past 2^53 is given as a string of digits, since JavaScript
     can't hold it. A project's own types (`{d, date}`, `{a, money}`) are written by functions it
     gives the table, and a type with no function is an error when the table loads; money computed
-    by the app's own rules is such a type.
+    by the app's own rules is such a type. A typed value has one type and style in its template,
+    wherever it is written (in every case of a plural or select): a screen keys a value's style by
+    its name, so a template that draws one value in two styles (`{a, money}` in one case,
+    `{a, money, whole}` in another) is an error when the table loads, naming the code and the value.
 - **What a screen draws its own way comes in parts** (`format_parts`, beside `format`'s one text).
     A value is its own piece, a typed one carrying its type: an amount masked or colored by its
     sign, a name as a link. A tag

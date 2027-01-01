@@ -31,7 +31,9 @@
 // A project's own types ({d, date}, {a, money, code}) are written by functions it passes,
 // {types: {money: fn}}: fn(value, style) gives the text, `style` being what follows the type in
 // the template (undefined when nothing does). A template with a type that has no function fails
-// when the table loads.
+// when the table loads. A typed value has one type and style in its template, wherever it is
+// written (in every case of a plural or select): a screen keys its style by the value's name, so a
+// template that writes it two ways fails when the table loads too. A plain {a} beside it is fine.
 //
 // Tags are FormatJS's rich text (intl-messageformat), an extension, not ICU's own: a name with no
 // attributes around words, values and other tags. A template holds no markup, only these names;
@@ -250,14 +252,29 @@
         }
     }
 
-    // The template's nodes, every tag in them one of `tags` and every type `number` or one of `types`.
+    // A typed argument as a template writes it: {a, money} or {a, money, whole}.
+    function shape(name, kind, style) {
+        return `{${name}, ${kind}${style === undefined ? "" : ", " + style}}`;
+    }
+
+    // The template's nodes, every tag in them one of `tags`, every type `number` or one of `types`,
+    // and each typed value given one type and style wherever it is written: a screen keys a value's
+    // style by its name, so a value written two ways would be drawn one of them wrongly.
     function checked(template, tags, types) {
         const nodes = parse(template);
         const q = JSON.stringify(template);
+        const typed = new Map();
         walk(nodes, (node) => {
             if ("tag" in node && !tags.has(node.tag)) throw new MessageError(`tag <${node.tag}> isn't one of the table's tags in ${q}`);
-            if ("typed" in node && node.type !== "number" && !types.has(node.type)) {
+            if (!("typed" in node)) return;
+            if (node.type !== "number" && !types.has(node.type)) {
                 throw new MessageError(`type ${JSON.stringify(node.type)} has no function in ${q} (number is built in)`);
+            }
+            if (!typed.has(node.typed)) typed.set(node.typed, node);
+            const first = typed.get(node.typed);
+            if (first.type !== node.type || first.style !== node.style) {
+                const two = `${shape(node.typed, first.type, first.style)} and ${shape(node.typed, node.type, node.style)}`;
+                throw new MessageError(`value ${JSON.stringify(node.typed)} is drawn in two styles, ${two}, in ${q}`);
             }
         });
         return nodes;
