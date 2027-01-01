@@ -334,8 +334,8 @@ stay as they are spelled (an API's `ERROR_CANCELLED`, a product's own name).
 # Messages an app shows
 
 What a program shows its user follows these rules. The first ones are for a value that is wrong or
-an action that fails or is refused (an error, a refusal, a toast), the next for a question asked
-before an action, and the rest for every message.
+an action that fails or is refused (an error, a refusal, a toast), the next for a question that
+confirms a lasting action already asked for, and the rest for every message.
 
 - **Which form: can the screen point at the value to change?** When the fix is to change a value,
     the message is on that value's field, which is highlighted (a red border), in the field form
@@ -362,7 +362,14 @@ before an action, and the rest for every message.
     a filler such as "(try again later)" or "(contact an admin)" unless that is the remedy.
 - **What works, not what doesn't**: a limit's message names the limit ("must be less than 254
     characters"), never what the value is over.
-- **The question form**, for a question an app asks before an action: a question is neither a
+- **Confirming a lasting action already asked for.** The three rules below are for the questions
+    that come after the user has asked for a lasting change (pressed Save, Delete, Send) and before it
+    is made: the side that makes it (the server, the store) finds something the user should confirm
+    first, and asks, in a series the user can end. Cancel then means the change isn't made. A choice
+    inside an open dialog, which changes nothing until the dialog's own Save or Install, is no such
+    question: it is one of the dialog's controls, with only the answers the choice needs and no Cancel
+    of its own, since closing the dialog is already the way out.
+- **The question form**, for such a question: a question is neither a
     wrong value nor a failed action, so it takes neither form. It says what will change, then what
     that means: "<what will change>? <what it means>": "Change 2024's filed figures? Its gains move
     by $1,240.00". Its values come as parts, drawn as anywhere else (an amount masked or colored by
