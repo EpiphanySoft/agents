@@ -333,10 +333,21 @@ stay as they are spelled (an API's `ERROR_CANCELLED`, a product's own name).
 
 # Messages an app shows
 
-What a program shows its user follows these rules. The first ones are for a value that is wrong or
-an action that fails or is refused (an error, a refusal, a toast), the next for a question that
-confirms a lasting action already asked for, and the rest for every message.
+What a program shows its user follows these rules. The first says which texts go in the message
+table; the next are for a value that is wrong or an action that fails or is refused (an error, a
+refusal, a toast), the next for a question that confirms a lasting action already asked for, and
+the rest for every message.
 
+- **What goes in the table.** Two tests, in order. First: does code or a test tell the text apart
+    as a result, refusal, error or state? Then it is a message, with a code: the table is first for
+    testability, as a narrow exception class is caught rather than a broad base class. Second: is
+    it words around a value, presented to a person (a screen, an email)? Then it comes from the
+    table too, so the value is drawn by its type (masked, colored, a link, a date worded alike
+    everywhere), reaches the page as text and never through an HTML sink, and takes its styling
+    from tags. A log line is neither: plain text for the system's own reading, never rendered, with
+    no masking, markup to escape or styling, so it stays in the program's code, as command help,
+    headings and instructions do. A test checks the code of the message the user sees and the
+    state a logged event leaves, never a log line's words.
 - **Which form: can the screen point at the value to change?** When the fix is to change a value,
     the message is on that value's field, which is highlighted (a red border), in the field form
     below; for a relation between values, on the one to change, most often the one that depends on
@@ -388,8 +399,8 @@ confirms a lasting action already asked for, and the rest for every message.
 - **A code's shape follows the kind of message**: a problem (an error, a refusal) is
     `[<family>.]<subject>-<problem>`, the problem a word from the project's own listed vocabulary
     (`required`, `too-long`, `invalid`); a question is `question.<subject>`; any other message (a
-    label, a log line, a notice) is `<family>.<subject>`, its family naming the kind (`log.`,
-    `label.`, `activity.`, `alert.`). In each, the subject is a noun phrase with its modifiers
+    label, a notice, a state shown) is `<family>.<subject>`, its family naming the kind (`label.`,
+    `activity.`, `alert.`). In each, the subject is a noun phrase with its modifiers
     first, so dropping words from the left generalizes it (`bitcoin-address-invalid` is an
     `address-invalid`).
 - **One table of codes to templates** holds every message's words; a call site names a code and its

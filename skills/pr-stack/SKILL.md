@@ -61,10 +61,10 @@ rebase (`CLAUDE.md`, *PR terms*).
 ## Questions don't wait
 
 A stack usually runs unattended, so a question that comes up never stops or delays a PR, attended
-or not. The coordinator answers it with its recommendation (every question carries one) and adds it
-to the stack's **decisions to review**: a file in the project's `temp/` that outlives the session,
-each entry with the question, its options, the answer applied, and the commit or PR that applied
-it. Each entry's options mark the one built, `(as built)`: the one that needs no further change.
+or not. The coordinator answers it with its recommendation (every question carries one) and, when
+it is a call the list keeps (below), adds it to the stack's **decisions to review**: a file in the
+project's `temp/` that outlives the session, each entry with the question, its options, the answer
+applied, and the commit or PR that applied it. Each entry's options mark the one built, `(as built)`: the one that needs no further change.
 Every status message about the stack's PRs says how many wait, on its own line just before the
 merge lines: `12 decisions pending review`. A merge line never waits on them: a PR that is built
 and green is `Merge is yours.`
@@ -77,8 +77,13 @@ the work this stack is running now, the lanes it was started with or added to; t
 other open work (a sweep's schedule, open issues) is never counted. An open PR isn't counted,
 since its merge line follows, and neither is another repository's.
 
-- **Left out of the list:** questions about the PR process's own mechanics (which PR a change goes
-    into), and decisions with no bearing on what lands (a change made and reverted within the
+- **What the list keeps:** only the calls that decide what the product is or does, or that leave
+    a follow-up open, since walking a record of work already done decides nothing. How or when
+    merged work was done (the order of lanes, which PR took a change, a flaky test found at its
+    cause and fixed, a test's set-up, where code sits, a fact since settled) is recorded in the
+    PR's description, not the list.
+- **Left out of the list** too: questions about the PR process's own mechanics (which PR a change
+    goes into), and decisions with no bearing on what lands (a change made and reverted within the
     stack).
 - **The review.** The owner may walk thru the list at any time (`CLAUDE.md`, *Walk thru*). A
     different answer is a change at the top of the stack its PR is in (the PR itself, if nothing
