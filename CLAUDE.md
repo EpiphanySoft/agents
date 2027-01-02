@@ -273,6 +273,16 @@ When the machine runs other projects' sessions too:
 - **Poll slowly.** Watch a CI run with `gh run watch <id> --interval 120` (never under 60), in the
     background, one watch per run. A fast poll from several sessions runs out the API's rate limit
     for all of them.
+- **CI's runners are shared too.** An account's hosted runners run only so many jobs at once (20 on
+    GitHub's Free plan), across all its repositories, so a run's jobs wait in a queue whenever other
+    runs fill them, and its wall time changes with load no one here controls. So:
+    - **CI's time is measured without the waits**: each job's own run time, chained through its
+        `needs`, as if it had started the moment the jobs it waits on ended. A budget for CI's time
+        holds that figure, reports the time lost to waits beside it, and names the chain that sets it.
+    - **A runner is used whole before another is added.** A slow job is made parallel inside itself
+        first (a test runner's workers, one per core) and split into more jobs only after: each added
+        job queues for the same shared runners, so a split can lengthen the wall time it was meant to
+        shorten.
 - **Scratch files go in a folder of your own** (`mktemp -d -p temp`, see *Agents that don't
     stop*), deleted when done. Never delete a folder's contents you didn't create: a session's
     scratchpad is shared with its agents, and an agent's cleanup of it removed the coordinator's
