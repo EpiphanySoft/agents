@@ -273,6 +273,16 @@ When the machine runs other projects' sessions too:
 - **Poll slowly.** Watch a CI run with `gh run watch <id> --interval 120` (never under 60), in the
     background, one watch per run. A fast poll from several sessions runs out the API's rate limit
     for all of them.
+- **CI's runners are shared too.** An account's hosted runners run only so many jobs at once (20 on
+    GitHub's Free plan), across all its repositories, so a run's jobs wait in a queue whenever other
+    runs fill them, and its wall time changes with load no one here controls. So:
+    - **CI's time is measured without the waits**: each job's own run time, chained through its
+        `needs`, as if it had started the moment the jobs it waits on ended. A budget for CI's time
+        holds that figure, reports the time lost to waits beside it, and names the chain that sets it.
+    - **A runner is used whole before another is added.** A slow job is made parallel inside itself
+        first (a test runner's workers, one per core) and split into more jobs only after: each added
+        job queues for the same shared runners, so a split can lengthen the wall time it was meant to
+        shorten.
 - **Scratch files go in a folder of your own** (`mktemp -d -p temp`, see *Agents that don't
     stop*), deleted when done. Never delete a folder's contents you didn't create: a session's
     scratchpad is shared with its agents, and an agent's cleanup of it removed the coordinator's
@@ -379,7 +389,7 @@ the rest for every message.
     first, and asks, in a series the user can end. Cancel then means the change isn't made. A choice
     inside an open dialog, which changes nothing until the dialog's own Save or Install, is no such
     question: it is one of the dialog's controls, with only the answers the choice needs and no Cancel
-    of its own, since closing the dialog is already the way out.
+    of its own, since closing is already the way out (*Every dialog can be closed*, below).
 - **The question form**, for such a question: a question is neither a
     wrong value nor a failed action, so it takes neither form. It says what will change, then what
     that means: "<what will change>? <what it means>": "Change 2024's filed figures? Its gains move
@@ -393,6 +403,11 @@ the rest for every message.
     Cancel and Next on the right; the last has Confirm in Next's place, with Back on the left when
     there was a question before it. A question alone has Cancel and Confirm. Confirm may be the
     action's own verb instead ("Remove", "Change Them"), which says what pressing it does.
+- **Every dialog can be closed, and closing it declines.** Its close button and Escape do what its
+    way of declining does (No, Cancel, keep what is there), so a user can always back out the way
+    they expect. A dialog that refines an earlier one and has no decline of its own (its answers are
+    a choice between two settings) declines the earlier one when closed. Only a dialog that stands
+    alone and has no way to decline goes without them, and its code says why.
 - **Each message has a stable code** (`name-required`, `name-too-long`), from which its words are
     made: code and tests tell problems (and questions) apart by the code, so the words can change,
     or be translated, without a test changing.
