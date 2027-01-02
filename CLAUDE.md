@@ -389,7 +389,7 @@ the rest for every message.
     first, and asks, in a series the user can end. Cancel then means the change isn't made. A choice
     inside an open dialog, which changes nothing until the dialog's own Save or Install, is no such
     question: it is one of the dialog's controls, with only the answers the choice needs and no Cancel
-    of its own, since closing the dialog is already the way out.
+    of its own, since closing is already the way out (*Every dialog can be closed*, below).
 - **The question form**, for such a question: a question is neither a
     wrong value nor a failed action, so it takes neither form. It says what will change, then what
     that means: "<what will change>? <what it means>": "Change 2024's filed figures? Its gains move
@@ -403,6 +403,11 @@ the rest for every message.
     Cancel and Next on the right; the last has Confirm in Next's place, with Back on the left when
     there was a question before it. A question alone has Cancel and Confirm. Confirm may be the
     action's own verb instead ("Remove", "Change Them"), which says what pressing it does.
+- **Every dialog can be closed, and closing it declines.** Its close button and Escape do what its
+    way of declining does (No, Cancel, keep what is there), so a user can always back out the way
+    they expect. A dialog that refines an earlier one and has no decline of its own (its answers are
+    a choice between two settings) declines the earlier one when closed. Only a dialog that stands
+    alone and has no way to decline goes without them, and its code says why.
 - **Each message has a stable code** (`name-required`, `name-too-long`), from which its words are
     made: code and tests tell problems (and questions) apart by the code, so the words can change,
     or be translated, without a test changing.
